@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Oriv Stack · Layers · Dark</title>
+  <desc>Scalable appearance study. AppIcon.icon supplies the native mask and material.</desc>
+  <defs>
+    <linearGradient id="field" x2="0" y2="1"><stop offset="0" stop-color="#333333"/><stop offset="0.52" stop-color="#222224"/><stop offset="0.92" stop-color="#141415"/></linearGradient>
+    <linearGradient id="porcelain" x2="0" y2="1"><stop offset="0" stop-color="#788FB9"/><stop offset="0.52" stop-color="#556C96"/><stop offset="0.92" stop-color="#394E76"/></linearGradient>
+    <linearGradient id="shine" x1=".2" y1="0" x2=".8" y2="1"><stop stop-color="white" stop-opacity=".44"/><stop offset=".48" stop-color="white" stop-opacity="0"/><stop offset="1" stop-color="white" stop-opacity=".25"/></linearGradient>
+    <path id="tile" d="M380 0 H644 C790 0 871 12 939 85 C1012 153 1024 234 1024 380 V644 C1024 790 1012 871 939 939 C871 1012 790 1024 644 1024 H380 C234 1024 153 1012 85 939 C12 871 0 790 0 644 V380 C0 234 12 153 85 85 C153 12 234 0 380 0 Z"/>
+    <path id="ribbon" d="M561.7 485.1 549.16 477.39Q530.01 466.5 512 466.5Q493.8 466.5 474.43 477.62L296.53 580.56Q275.43 592.71 266.64 601.83Q265.5 603.02 264.69 604Q265.5 604.98 266.64 606.17Q275.33 615.19 295.99 627.13L472.48 720.86Q492.91 732 512 732Q531.09 732 551.2 721.03L728.52 626.86Q745.48 617.46 753.83 609.41Q756.17 607.16 757.45 605.37Q753.25 598.85 740.66 589.74L779.34 536.26Q831.22 573.79 823.04 616.79Q818.95 638.31 799.64 656.93Q785.04 671 759.48 685.14L582.8 778.97Q547.91 798 512 798Q476.09 798 441.52 779.14L264.52 685.14Q264.02 684.88 263.53 684.6Q234.39 667.82 219.11 651.96Q197.5 629.53 197.5 604Q197.5 578.47 219.11 556.04Q234.39 540.18 263.47 523.44L441.57 420.38Q476.2 400.5 512 400.5Q547.8 400.5 582.43 420.38Q582.87 420.63 583.3 420.9L596.3 428.9ZM462.3 538.9 474.84 546.61Q493.99 557.5 512 557.5Q530.2 557.5 549.57 546.38L727.47 443.44Q748.57 431.29 757.36 422.17Q758.5 420.98 759.31 420Q758.5 419.02 757.36 417.83Q748.67 408.81 728.01 396.87L551.52 303.14Q531.09 292 512 292Q492.91 292 472.8 302.97L295.48 397.14Q278.52 406.54 270.17 414.59Q267.83 416.84 266.55 418.63Q270.75 425.15 283.34 434.26L244.66 487.74Q192.78 450.21 200.96 407.21Q205.05 385.69 224.36 367.07Q238.96 353 264.52 338.86L441.2 245.03Q476.09 226 512 226Q547.91 226 582.48 244.86L759.48 338.86Q759.98 339.12 760.47 339.4Q789.61 356.18 804.89 372.04Q826.5 394.47 826.5 420Q826.5 445.53 804.89 467.96Q789.61 483.82 760.53 500.56L582.43 603.62Q547.8 623.5 512 623.5Q476.2 623.5 441.57 603.62Q441.13 603.37 440.7 603.1L427.7 595.1Z"/>
+    <clipPath id="cut"><use href="#tile"/></clipPath>
+    <clipPath id="inside"><use href="#ribbon"/></clipPath>
+    <filter id="soft" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="8"/></filter>
+    <filter id="fine" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="3"/></filter>
+  </defs>
+  <use href="#tile" fill="url(#field)"/>
+  <g clip-path="url(#cut)"><use href="#tile" fill="none" stroke="url(#shine)" stroke-width="24" filter="url(#soft)"/></g>
+  <use href="#ribbon" transform="translate(0 6)" opacity=".10" filter="url(#soft)"/>
+  <use href="#ribbon" fill="url(#porcelain)"/>
+  <g clip-path="url(#inside)">
+    <use href="#ribbon" fill="none" stroke="white" opacity="0.3" stroke-width="17" filter="url(#fine)"/>
+    <use href="#ribbon" fill="none" stroke="#211B2C" opacity=".24" stroke-width="7" filter="url(#fine)"/>
+  </g>
+</svg>

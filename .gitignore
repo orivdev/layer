@@ -1,0 +1,41 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode / Swift
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Go
+bin/
+dist/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local VM / spike artifacts
+*.img
+*.raw
+*.qcow2
+*.iso
+*.vmlinuz
+*.initrd
+*.csv
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*~
