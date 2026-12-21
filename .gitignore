@@ -4,7 +4,11 @@
 .LSOverride
 ._*
 
-# Xcode / Swift
+# Rust
+/target/
+**/*.rs.bk
+
+# Xcode / Swift (optional macOS helper / menu-bar app)
 .build/
 .swiftpm/
 DerivedData/
@@ -17,15 +21,11 @@ DerivedData/
 *.dSYM.zip
 *.dSYM
 
-# Go
-bin/
-dist/
-*.exe
-*.test
-*.out
-coverage.txt
-
-# Local VM / spike artifacts
+# Local runtime state & spike artifacts
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sock
 *.img
 *.raw
 *.qcow2
@@ -34,7 +34,10 @@ coverage.txt
 *.initrd
 *.csv
 
-# Editors
+# Local secrets & editors
+.env
+.env.*
+!.env.example
 .vscode/
 .idea/
 *.swp

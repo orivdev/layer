@@ -1,0 +1,15 @@
+[package]
+name = "oriv-core"
+description = "Core resource types, isolation tiers, host headroom, and policy models for Oriv Layer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

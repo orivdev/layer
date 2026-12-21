@@ -1,189 +1,107 @@
 # Implementation plan
 
-Product: **Oriv Layer**. CLI: `oriv-layer`. App: `Oriv Layer.app`. Target: Apple Silicon, macOS 15+.
-Estimates assume one developer, part-time, with AI assistance. They are guesses
-to be revised after Phase 0.
+Product: **Oriv Layer**. CLI/MCP binary: `oriv-layer`. Daemon: `oriv-layerd`.
+Targets: **macOS (Apple Silicon, macOS 15+)** and **Linux (arm64 / x86_64)**.
+Language: **Rust** (single cross-platform workspace; optional Swift helpers/UI on macOS only where Apple SDKs require it).
+
+Estimates assume one developer, part-time, with AI assistance, and stop gates between phases so every phase stands on its own.
 
 | Phase | Outcome | Estimate |
 |---|---|---|
-| 0. Feasibility spike | Proof (or disproof) that guest memory can be returned to macOS | 1–2 weeks |
-| 1. Core runtime | Daily-drivable CLI: profiles, Docker, memory governor, auto-sleep | 6–8 weeks |
-| 2. Mac experience | Menu-bar app, domains + HTTPS, Docker Desktop migration, project profiles | 6–8 weeks |
-| 3. Release & hardening | Signed builds, Homebrew, updates, soak tests, docs | 4 weeks, then ongoing |
+| 0. Feasibility & benchmarks | Prove lease safety under crashes/sleep and benchmark open-source container engines | 2–3 weeks |
+| 1. Local Rust broker | Daily-drivable `oriv-layerd` + `oriv-layer`: Docker discovery, `heavy_build_slots`, auto-hygiene | 4–6 weeks |
+| 2. Isolation & agent integration | DB isolation tiers, `oriv-layer mcp`, Codex/Claude hooks, T3 commands, T3-safe simulator recommendations | 4–6 weeks |
+| 3. Fleet visibility | Read-only fleet inventory across Macs & Linux nodes + `oriv-layer explain <job>` | 3–4 weeks |
+| 4. Hardened remote execution | One approved remote-snapshot job workflow to dev-only workers with strict policy & zero secret leaks | 4–8 weeks |
+| 5. Evidence-driven extras | Optional SwiftUI menu-bar app (`OrivKit`), advanced scheduling, and custom Swift `oriv-vz-helper` *only* if Phase 0 benchmarks justify it | As needed |
 
-**v0.1 (personal daily driver) ≈ end of Phase 1. v0.5 (shareable) ≈ end of Phase 3.**
+**Milestone check:** Stopping after **Phase 2** already delivers a complete, daily-drivable autonomous development helper (preventing overlapping heavy builds, safely reusing containers/DBs, coordinating simulators without disturbing T3 Code, and giving Codex, Claude Code, T3 Code, and terminals one entry point).
 
 ---
 
-## Architecture
+## Phase 0 — Feasibility & concrete go/no-go gates (2–3 weeks)
 
-```
-┌──────────────────────────── macOS host ─────────────────────────────┐
-│  Oriv Layer.app (SwiftUI menu bar)         oriv-layer CLI           │
-│              └──────── JSON-RPC over unix socket ────────┘          │
-│                       oriv-layerd (Go daemon)                       │
-│  profiles · VM lifecycle · memory governor · sleep/wake ·           │
-│  socket proxy · port forwarding · DNS + HTTPS proxy · migration     │
-│                              │                                      │
-│        Virtualization.framework (via Code-Hex/vz and/or Lima)       │
-│   balloon device · vsock · VirtioFS · Rosetta · save/restore state  │
-└──────────────────────────────┼──────────────────────────────────────┘
-          ┌────────── Linux VM (one per profile) ──────────┐
-          │ minimal kernel (cgroup v2, PSI, MGLRU, balloon) │
-          │ dockerd + containerd + Rosetta binfmt           │
-          │ oriv-layer-agent: metrics + reclaim over vsock  │
-          └─────────────────────────────────────────────────┘
-```
+Before writing broad features, prove every hard systems boundary with reproducible tests.
 
-### Components
+### Track 0A — Broker, lease, and isolation proof
 
-| Component | Language | Responsibility |
+| Experiment | Pass condition | Failure decision |
 |---|---|---|
-| `oriv-layerd` | Go | Owns VMs and profiles; runs the governor, socket proxy, DNS, HTTPS proxy |
-| `oriv-layer` | Go | CLI client for `oriv-layerd`; also manages `docker context` |
-| `oriv-layer-agent` | Go (static, linux/arm64) | In-guest: reports memory/PSI/cgroup stats, executes reclaim |
-| `Oriv Layer.app` | Swift/SwiftUI | Menu bar: profiles, per-project memory, start/stop, settings |
-| Guest image | Alpine-based, built in CI | Kernel config + dockerd + agent; versioned and checksummed |
+| Local broker races | 100 concurrent requests for one exclusive resource, **0 double grants** | Fix before adding providers |
+| Crash recovery | 100 randomized client/daemon kills, **0 unsafe reassignments** | Do not enable fleet execution |
+| Sleep & partition | Repeated laptop sleep and network loss, **0 active workloads stolen** | Keep remote execution disabled |
+| Simulator sharing | Two competing interactive sessions, **0 unintended session interference** | Keep device layer recommendation-only |
+| Database isolation | Parallel worktrees running migrations and role changes without cross-contamination | Default privileged suites to `exclusive-cluster` |
+| Agent compliance | 30 representative Codex, Claude Code, and T3 jobs, **≥ 95% automatic participation** | Strengthen hooks/wrappers before expanding |
+| Remote snapshots | Dirty worktree reproduced accurately, **0 secret canaries transferred**, **0 unintended mounts** | Local-only execution |
+| Remote benefit | **≥ 20% median end-to-end speedup** on heavy jobs including transfer & setup | Keep placement manual |
+| Broker overhead | Idle CPU **< 0.2%** of one core, daemon RSS **< 30 MiB**, local lease p95 **< 50 ms** | Simplify before adding features |
+| Production isolation | Adversarial job declarations cannot reach production sockets, credentials, or hosts | Block fleet release |
 
-### Memory governor (the core differentiator)
+### Track 0B — Independent container-engine benchmark (`docs/spikes/0001-runtime-benchmark.md`)
 
-Control loop in `oriv-layerd`, per running VM, every ~2 s:
+Benchmark **Kiri**, **Colima/Lima** (including adaptive ballooning work), and **OrbStack** (plus Docker Desktop baseline) on representative **PostGIS/GIS**, **Node/web**, and **mixed-arch (`amd64` + `arm64`)** stacks:
 
-1. Read from `oriv-layer-agent`: `MemAvailable`, PSI `memory some/full avg10`, page-cache size.
-2. **Shrink path** (slow, conservative): if PSI ≈ 0 and available memory exceeds
-   `headroom = max(256 MB, 15 % of used)`, ask the agent to reclaim page cache
-   (`memory.reclaim` on the root cgroup), then lower the balloon target in small
-   steps (e.g. 128 MB per tick).
-3. **Grow path** (fast): if PSI rises above a threshold or available memory falls
-   below headroom, deflate the balloon immediately by a large step.
-4. Bounds and hysteresis: never below a profile floor, never above the profile max;
-   cooldown after any grow to avoid oscillation.
-5. Every decision is logged as structured metrics (used by tests and the app).
-
-Fallback if ballooning doesn't release host memory (Phase 0 outcome B):
-auto-sleep + small per-project VMs (profiles) remain the memory strategy.
-
-### Auto-sleep and wake
-
-- When a profile has no running containers for N minutes (default 10), `oriv-layerd`
-  saves the VM state (Virtualization.framework save/restore, macOS 14+) and stops it.
-- `oriv-layerd` owns the host-side Docker socket. A client connecting to a sleeping
-  profile's socket triggers restore; the connection is held until the engine answers.
+- Measure usable host memory recovery (not just process `phys_footprint`), host compressor/swap pressure, guest PSI, cold start vs. wake latency, and a **24-hour mixed-workload soak** with zero governor-induced OOM kills.
+- Retain the target of **≥ 70% memory recovery within 60 seconds** under controlled pressure.
+- **ADR-0001 decision gate:** If an existing open-source runtime passes, adopt it as a pluggable provider under Oriv Layer. Only fund a separate Swift `oriv-vz-helper` if existing open-source runtimes fail a documented requirement and a prototype beats them cleanly.
 
 ---
 
-## Phase 0 — Feasibility spike (1–2 weeks)
-
-**Question:** On Virtualization.framework, does shrinking the balloon actually reduce
-the VM process's `phys_footprint` on macOS? (Apple's docs say yes; some third-party
-write-ups say no.)
-
-Tasks:
-
-1. `spikes/balloon/`: minimal Go program using `github.com/Code-Hex/vz/v3` that boots
-   an arm64 Linux kernel + initramfs with: virtio console, vsock, balloon device,
-   one VirtioFS share. Sign ad-hoc with the `com.apple.security.virtualization`
-   entitlement.
-2. Guest workload script: allocate 4 GB (`stress-ng --vm-bytes 4G --vm-keep`), hold
-   30 s, free it; also a page-cache workload (`cat` a 3 GB file).
-3. Host sampler: log `footprint -p <pid>` and `vmmap --summary` every second to CSV.
-4. Experiments (each run 3×):
-   - A. Baseline: no reclaim.
-   - B. Guest `drop_caches` only.
-   - C. Balloon target lowered after the workload frees memory.
-   - D. C + `memory.reclaim` before ballooning.
-   - E. Save/restore: time to save, time to resume, footprint after resume.
-5. Write `docs/spikes/0001-balloon.md` with charts and a recommendation.
-
-**Go / no-go criteria**
-
-| Result | Decision |
-|---|---|
-| Footprint drops by ≥ 70 % of freed memory within 60 s, guest stable | **Go**: governor is the core feature |
-| Drops partly or slowly | Go with tuned expectations; prioritise auto-sleep too |
-| No drop | **Pivot**: auto-sleep + per-project VMs; consider upstreaming to Lima only |
-
-Also decide in Phase 0: **build on Lima** (extend its `vz` driver with balloon + agent)
-**or** a thin own VM layer on `Code-Hex/vz` reusing Lima components
-(`gvisor-tap-vsock`, image tooling). Record it as ADR-0001.
-
----
-
-## Phase 1 — Core runtime (6–8 weeks)
+## Phase 1 — Local Rust broker & zero-intervention hygiene (4–6 weeks)
 
 | Milestone | Scope | Done when |
 |---|---|---|
-| M1 VM lifecycle | `oriv-layer start/stop/status/list/delete [profile]`; profile YAML (cpu, memory min/max, disk, mounts); Rosetta; VirtioFS for `/Users` | An `amd64` PostGIS container runs cleanly via Rosetta |
-| M2 Docker | dockerd in guest; socket forwarded to `~/.oriv-layer/<profile>/docker.sock`; `docker context` created automatically | `docker compose up` works unchanged across both `amd64` and `arm64` full-stack apps |
-| M3 Networking | Published ports reachable on `localhost`; outbound NAT; host reachable as `host.docker.internal` | Multi-service web + auth + tile-server stack is reachable from the host browser |
-| M4 Agent | `oriv-layer-agent` over vsock: metrics + reclaim commands | Metrics visible via `oriv-layer stats` |
-| M5 Governor v1 | Control loop above, with bounds and hysteresis | Host footprint returns to < 1 GB within 60 s after a heavy multi-container stack stops (if Phase 0 = go) |
-| M6 Auto-sleep | Idle → save + stop; socket-triggered wake | `docker ps` against a sleeping profile answers in ≤ 2 s |
+| M1 Durable leases | SQLite-backed `oriv-leases` with generation fencing, TTL → `SUSPECT`, and live process/container reconciliation | Passes 100-race and 100-kill harnesses |
+| M2 Inventory & headroom | Read-only discovery of Docker/OrbStack/Colima/Kiri/Podman, simulators/emulators, ports, RAM/swap/disk/battery | `oriv-layer status` answers in < 50 ms |
+| M3 Job supervision | `.oriv-layer.yml` loader + `oriv-layer run <job>` with automatic `heavy_build_slots` queuing and heartbeat renewal | Two parallel heavy builds serialize cleanly without manual locks or OOMs |
+| M4 Autonomous hygiene | `oriv-layer doctor` + background reconciler parking idle broker stacks and flagging leaked simulators/orphan test containers | Zero orphan test containers or leaked CI simulators after 1 week of daily use |
 
-Exit: daily-drive Oriv Layer instead of Docker Desktop / OrbStack across real development projects for 2 weeks.
-
-## Phase 2 — Mac experience (6–8 weeks)
-
-| Milestone | Scope |
-|---|---|
-| M7 Menu-bar app | SwiftUI (sharing `OrivKit` patterns); profiles, containers, per-project memory graph, start/stop, settings |
-| M8 Domains + HTTPS | DNS server in `oriv-layerd` + `/etc/resolver/layer.local`; `<service>.<project>.layer.local`; local CA in Keychain; HTTPS reverse proxy |
-| M9 Project profiles | `.oriv-layer.yml` in a repo picks profile + sizes; auto-detected from compose `name:`; heavy stacks get their own VM |
-| M10 Migration | Import images (`docker save`/`load`) and volumes (tar via helper container) from Docker Desktop; recreate compose projects |
-| M11 amd64 advisor | Warn when a project runs `amd64` images; suggest `arm64` alternatives |
-
-## Phase 3 — Release & hardening (4 weeks, then ongoing)
-
-- Developer ID signing + notarization; Homebrew tap (`brew install --cask oriv-layer`); Sparkle updates via `oriv.dev`.
-- Guest image build pipeline with pinned, checksummed kernel/dockerd versions.
-- Soak test: 24 h cycling mixed `arm64` + `amd64` database and GIS stacks; zero governor-caused OOM kills.
-- Docs site; security policy (`SECURITY.md`); opt-in telemetry only.
-- Optional: k3s profile, Linux machines, VirtioFS caching tuning.
+Exit: daily-drive `oriv-layer` locally across active Mac projects for 2 weeks.
 
 ---
 
-## Testing strategy
+## Phase 2 — Isolation, simulators & agent integration (4–6 weeks)
 
-| Layer | How |
+| Milestone | Scope |
 |---|---|
-| Governor logic | Unit tests + replay of recorded metric traces (simulation, runs on Linux CI) |
-| VM integration | macOS Apple Silicon runner: boot, compose up, ports, Rosetta |
-| Memory benchmarks | Scripted workloads → footprint curves; regressions fail CI |
-| Resume / startup | Timed cold start, sleep, wake |
-| File I/O | `npm install` and `go build` on a VirtioFS mount vs native |
-| Dogfooding | Heavy `amd64` GIS/auth stacks, PostGIS + MinIO + Go web apps, native `arm64` Node/Postgres services, and lightweight tunnel containers |
+| M5 DB isolation tiers | Automatic allocation for `shared-cluster`, `disposable-db`, `exclusive-cluster`, and `project-volume` with loopback ports and verified volume ownership |
+| M6 Device coordination | `personal` / `project-persistent` / `disposable-testing` registry; T3-safe simulator recommendations (never closing or stealing external sessions) |
+| M7 MCP server | `oriv-layer mcp` stdio mode exposing `list_resources`, `plan_job`, `run_approved_job`, `job_status`, `cancel_owned_job` |
+| M8 Agent hooks & scripts | Turnkey setups for Codex hooks, Claude Code `PreToolUse` hooks, and T3 Code project commands |
 
-## Repository layout (target)
+---
 
-```
-cmd/oriv-layer/         CLI
-cmd/oriv-layerd/        daemon
-agent/                  oriv-layer-agent (guest)
-internal/vm/            VM lifecycle (vz / Lima adapter)
-internal/governor/      memory governor
-internal/net/           port forwarding, DNS, HTTPS proxy
-internal/profile/       profile + .oriv-layer.yml handling
-image/                  guest image build (kernel config, rootfs)
-app/                    SwiftUI menu-bar app (Xcode project)
-Assets/Brand/           AppIcon.icon, SVGs, menu-bar template, previews
-spikes/                 throwaway experiments
-docs/                   plan, ADRs, spike reports
-```
+## Phase 3 — Read-only fleet visibility & manual placement (3–4 weeks)
 
-## Key risks
+- Pair Macs and Linux dev machines over Tailscale / mTLS with explicit host-local policy.
+- `oriv-layer fleet status` shows live capacity, warm stacks, and battery/AC status across every linked dev node.
+- `oriv-layer explain <job>` evaluates constraints and ranks nodes transparently (locality, warm resources, queue wait, architecture, AC power, memory/disk pressure).
+
+---
+
+## Phase 4 — Hardened remote-snapshot execution (4–8 weeks)
+
+- Immutable content-hashed source bundles (base commit + tracked diffs; strict deny-list for `.env`, SSH keys, signing identities, and cloud creds).
+- Dedicated dev-only worker nodes (never production hosts) running under unprivileged accounts with Linux rootless Docker + `systemd-run --user` cgroup v2 quotas.
+- Automatic log streaming, approved artifact retrieval, and clean workspace teardown.
+
+---
+
+## Phase 5 — Evidence-driven UI & optional runtime ownership
+
+- Native SwiftUI + `OrivKit` menu-bar app (`Oriv Layer.app`) showing fleet nodes, active leases, per-project memory, and 1-click sleep/wake.
+- Homebrew cask + Developer ID signing/notarization + Sparkle updates via `oriv.dev`.
+- Optional Swift `oriv-vz-helper` process over Unix socket **only if** Phase 0 benchmarks prove existing open-source runtimes fall short.
+
+---
+
+## Key risks & mitigations
 
 | Risk | Mitigation |
 |---|---|
-| Balloon doesn't release host memory | Phase 0 go/no-go; fallback to auto-sleep + per-project VMs |
-| Governor too aggressive → OOM kills in Postgres | Fast-grow path on PSI, floors per profile, soak tests |
-| macOS updates break Virtualization.framework behaviour | Test betas from June; pin known-good guest image |
-| Scope creep toward full OrbStack parity | Phase gates; Phase 1 exit = personal daily driver only |
-| Maintenance burden | Build on Lima where possible; upstream the governor |
-
-## Open decisions
-
-1. Lima-based vs own thin layer on `Code-Hex/vz` — ADR-0001 after Phase 0.
-2. License: currently MIT (matching `orivdev/browser`, `orivdev/pulse`, and `orivdev/kit`); revisit Apache-2.0 before v0.1 if upstreaming heavily into Lima.
-3. Upstream the governor to Lima, keep it in Oriv Layer, or both.
-4. Governor defaults (headroom, step sizes, sleep timeout) — tune in Phase 1.
-5. Trademark / Homebrew cask conflict review before public v0.5 release.
+| Trying to build a hypervisor and fleet broker simultaneously | Pluggable providers; benchmark Kiri & Colima/Lima first; stop-gate after Phase 2 |
+| Agents bypassing the broker | Make `oriv-layer run` the easiest path + Codex/Claude hooks + T3 scripts + narrow MCP |
+| Shared DB corruption across worktrees | Explicit isolation tiers; default role-mutating suites to `exclusive-cluster` |
+| Stolen active workloads on laptop sleep/VPN drop | Durable node-local leases; TTL expiry marks `SUSPECT`, never auto-grants |
+| Untrusted repo touching production hosts | Strict host-local policy; exclude production hosts; no raw remote `exec` |

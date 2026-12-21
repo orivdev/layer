@@ -1,0 +1,21 @@
+[package]
+name = "oriv-cli"
+description = "CLI and stdio MCP server entry point for Oriv Layer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "oriv-layer"
+path = "src/main.rs"
+
+[dependencies]
+oriv-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,64 +1,54 @@
 # Long-term maintenance
 
+## Keeping solo-developer maintenance sustainable
+
+The single biggest maintenance trap in developer infrastructure is owning a custom macOS hypervisor, Linux OCI runtime, and distributed orchestrator all at once. Oriv Layer avoids that trap by design:
+
+1. **Own the coordination layer in Rust; plug in mature container engines underneath** (Docker, Rootless Docker, OrbStack, Colima/Lima, Kiri, Podman).
+2. **Never own a custom Linux OCI/containerd implementation.**
+3. **Never write a custom macOS `Virtualization.framework` helper unless Phase 0 benchmarks prove existing open-source runtimes fail a hard requirement.**
+4. **Stay lean and dogfood locally through Phase 2** before supporting external fleet deployments.
+
 ## Recurring work
 
 | Area | What | Cadence |
 |---|---|---|
-| macOS releases | Test betas from WWDC (June); fix Virtualization.framework, Rosetta, networking, permission changes before September | Yearly + point releases |
-| Apple Silicon | Validate new chips/features | ~Yearly |
-| Guest kernel | Security patches; memory features the governor relies on (PSI, MGLRU, balloon) | Monthly |
-| Docker / containerd / runc | CVE fixes; Docker API versions expected by the `docker` CLI | Monthly–quarterly |
-| Lima upstream | Merge releases; minimise local patches | Every few weeks |
-| Governor tuning | Edge cases from real workloads (OOM kills, oscillation) | Continuous early, then rarer |
-| Release engineering | Signing, notarization, Homebrew cask, Sparkle feed (`oriv.dev`), notes | Every release |
-| Support | Issues, repros, docs; spike after each macOS release | Continuous |
+| Rust dependencies & MSRV | Audit crates (`cargo audit` / `cargo deny`), keep dependency tree minimal | Monthly |
+| Container engine compatibility | Verify Docker CLI/Compose, Kiri, Colima/Lima, OrbStack, and Podman discovery adapters | Quarterly |
+| Agent & MCP compatibility | Keep `oriv-layer mcp` and Codex / Claude Code hook schemas aligned with upstream protocol updates | Quarterly |
+| Xcode / Android SDK changes | Verify `simctl` / `devicectl` / `adb` inventory parsing after major Xcode & Android releases | Yearly (June–Sept betas) |
+| Security & policy audits | Review lease fencing, snapshot secret exclusions, Unix socket permissions, and Tailscale/mTLS auth | Every release |
+| macOS app release engineering *(Phase 5)* | Developer ID signing, notarization, Homebrew cask, Sparkle feed on `oriv.dev` | Every release |
 
 ## Security responsibilities
 
-- Docker socket permissions (socket access ≈ root in the VM).
-- Local HTTPS CA: key in Keychain, scoped, revocable — a leak lets an attacker mint trusted certs.
-- Fast response to VM-escape / kernel CVEs.
-- Signed, verified auto-updates.
-- Pinned, checksummed guest components; `SECURITY.md` with a disclosure process.
+- **Private local socket (`0600`):** `oriv-layerd` only listens on an owner-only Unix socket locally; remote fleet endpoints require mutual authentication (Tailscale/mTLS) and explicit host-local policy.
+- **No repo-granted privilege:** `.oriv-layer.yml` inside a repository can never authorize arbitrary shell execution, host mounts, secret transfer, or access to production hosts.
+- **Zero secret transfer in snapshots:** Remote snapshot bundles strictly exclude `.env`, private keys, signing identities, and ignored local files.
+- **Safe reconciliation:** Lease expiry never steals active workloads; personal devices and externally owned interactive simulator sessions are never reset.
+- Provide a `SECURITY.md` disclosure policy before public v0.5 release.
 
 ## Recurring costs
 
 | Item | Cost |
 |---|---|
-| Apple Developer Program | $99 / year (shared across Oriv apps) |
-| CI on macOS | $0 on GitHub-hosted public macOS runners (plus optional Apple Silicon runner for VM/virtualization integration tests) |
-| Test hardware | Existing Apple Silicon Macs |
-| Domain, docs, update feed | Shared with `oriv.dev` |
-
-## Time, by scenario (estimates)
-
-| Scenario | Users | Hours / week |
-|---|---|---|
-| A. Personal tool | 1 | 1–3 |
-| B. Small OSS project | dozens–hundreds | 5–10 (+2–4 weeks each September) |
-| C. Popular project | thousands+ | 20–40; needs co-maintainers and funding |
+| CI on macOS & Linux (`macos-26` + `ubuntu-latest`) | **$0** on GitHub-hosted runners for public MIT repos |
+| Apple Developer Program *(Phase 5 signed app)* | $99 / year (shared across Oriv apps) |
+| Domain, docs, Sparkle update feed | Shared with `oriv.dev` |
+| Test hardware | Existing Apple Silicon Macs + dev-only Linux VM/VPS |
 
 ## Metrics to track
 
-| Metric | Why |
+| Metric | Target |
 |---|---|
-| Memory returned to macOS; idle footprint | The core promise |
-| Cold start / resume time | Perceived speed |
-| Crash / VM-failure rate per macOS version | Regressions after Apple updates |
-| OOM kills inside VMs | Governor too aggressive |
-| VirtioFS I/O (`npm install`, `go build`) | Most common complaint category |
-| Issue first-response time, open issues | Project health |
-| Homebrew installs, stars, active installs (opt-in) | Adoption: scenario A → B → C |
+| Daemon idle RSS & CPU | `< 30 MiB` RSS, `< 0.2%` of one core |
+| Local lease acquisition p95 | `< 50 ms` |
+| Double-grant / unsafe reassignment count | `0` |
+| Overlapping heavy-build OOM incidents | `0` |
+| Orphan test containers & leaked CI simulators | `0` after reconciliation |
+| Agent participation rate (Codex, Claude Code, T3 Code) | `≥ 95%` |
+| Remote snapshot end-to-end speedup *(Phase 4)* | `≥ 20%` median improvement |
 
-## Sustainability
+## End-of-life & portability
 
-- Bus factor: recruit at least one co-maintainer before scenario B.
-- Funding options if popular: GitHub Sponsors, OpenCollective. Keep licensing
-  stance clear and consistent across the Oriv family.
-- End-of-life plan: documented export of volumes/images back to Colima or Docker.
-
-## Strategy to keep maintenance low
-
-1. Stay in scenario A until the governor is proven on real workloads (2–3 months).
-2. Keep custom code small; build on Lima where possible.
-3. Upstream the governor to Lima so its maintainers share the load.
+Because Oriv Layer sits cleanly on top of standard Docker/Compose, Xcode/Android SDKs, and native Linux tooling, developers can stop using `oriv-layerd` at any time without migrating container volumes, images, or repositories.
