@@ -10,8 +10,53 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # After a merge, skip the tests when the pull request already passed them on exactly this code.
+  # Any doubt, or any error here, means the tests run.
+  already-tested:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.compare.outputs.skip }}
+    steps:
+      - id: compare
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          run_tests() { echo "Running the tests: $1" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+
+          pr=$(gh api "$api/commits/$GITHUB_SHA/pulls" --jq "
+            [.[] | select(.merge_commit_sha == \"$GITHUB_SHA\" and .head.repo.full_name == \"$GITHUB_REPOSITORY\")]
+            | first // empty | \"\(.number) \(.head.sha)\"")
+          [[ -n $pr ]] || run_tests "this commit did not come from a pull request here."
+          read -r number head <<<"$pr"
+
+          # Up to date with main, and the same files: the pull request tested exactly this code.
+          behind=$(gh api "$api/compare/$BEFORE...$head" --jq .behind_by)
+          [[ $behind == 0 ]] || run_tests "#$number was behind main."
+          merged_tree=$(gh api "$api/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          tested_tree=$(gh api "$api/git/commits/$head" --jq .tree.sha)
+          [[ $merged_tree == "$tested_tree" ]] || run_tests "the merged files differ from #$number."
+          moved=$(gh api "$api/issues/$number/events?per_page=100" --jq '[.[] | select(.event == "base_ref_changed")] | length')
+          [[ $moved == 0 ]] || run_tests "#$number was moved to another base branch."
+          passed=$(gh api "$api/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=success" --jq .total_count)
+          [[ $passed -gt 0 ]] || run_tests "#$number has no passing run."
+
+          echo "skip=true" >>"$GITHUB_OUTPUT"
+          echo "Skipping the tests: #$number passed them on exactly this code." | tee -a "$GITHUB_STEP_SUMMARY"
+
   rust:
     name: Rust (${{ matrix.os }})
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
