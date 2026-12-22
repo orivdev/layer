@@ -1,235 +1,252 @@
-use serde::{Deserialize, Serialize};
+//! Host readings and the rule that decides when a heavy job may start.
 
-/// Category of development resource coordinated by Oriv Layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ResourceKind {
-    HeavyBuildSlot,
-    ContainerStack,
-    Database,
-    Device,
-}
+use std::env;
+use std::fs;
+use std::process::Command;
+use std::thread;
 
-/// Ownership classification for simulators and emulators.
-///
-/// Enforces safety boundaries so personal devices and externally owned
-/// interactive sessions are never erased or terminated automatically.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DeviceOwnershipClass {
-    /// Owned by the user for personal use; never auto-reset or stopped.
-    Personal,
-    /// Shared across runs within the same trusted project.
-    ProjectPersistent,
-    /// Ephemeral test target; exclusively leased with verified clean state.
-    DisposableTesting,
-}
+use serde::Serialize;
 
-impl DeviceOwnershipClass {
-    /// Returns true only when automated teardown or reset is permitted.
-    pub fn allows_automated_reset(self) -> bool {
-        matches!(self, Self::DisposableTesting)
-    }
+/// Below this much available memory, a second heavy job has to wait.
+const LOW_MEMORY_MIB: u64 = 4_096;
 
-    /// Returns true when the device may be recommended for project reuse.
-    pub fn allows_project_reuse(self) -> bool {
-        matches!(self, Self::ProjectPersistent | Self::DisposableTesting)
-    }
-}
-
-/// Explicit database isolation tiers to prevent cross-worktree corruption.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DatabaseIsolation {
-    /// Shared compatible cluster with an isolated database and scoped role.
-    SharedCluster,
-    /// Dedicated disposable database for schema and migration tests.
-    DisposableDb,
-    /// Exclusive disposable cluster for privileged or role-mutating suites.
-    ExclusiveCluster,
-    /// Persistent project-owned volume for interactive local development.
-    ProjectVolume,
-}
-
-/// Explicit job execution modes (avoiding fragile bidirectional remote sync).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ExecutionMode {
-    Local,
-    Snapshot,
-    Workspace,
-}
-
-/// Live host telemetry used by the autonomous scheduler to protect headroom.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostHeadroom {
+/// What this machine looks like right now. A reading that failed is `None`,
+/// never a guess.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Host {
     pub os: String,
     pub arch: String,
     pub logical_cpus: usize,
-    pub total_memory_mib: u64,
-    pub available_memory_mib: u64,
-    pub swap_used_mib: u64,
-    pub disk_free_gib: u64,
-    pub on_ac_power: bool,
-    pub hosts_production: bool,
+    /// See [`usable_cpus`].
+    pub usable_cpus: Option<usize>,
+    pub total_memory_mib: Option<u64>,
+    pub available_memory_mib: Option<u64>,
+    /// The operating system itself reports memory pressure (macOS only).
+    pub under_memory_pressure: bool,
+    pub on_battery: bool,
 }
 
-impl HostHeadroom {
-    /// Computes the safe number of concurrent heavy build slots without manual tuning.
-    pub fn recommended_heavy_build_slots(&self) -> usize {
-        if self.hosts_production || self.disk_free_gib < 10 {
-            return 0;
+impl Host {
+    pub fn sample() -> Self {
+        let mut host = Self {
+            os: env::consts::OS.into(),
+            arch: env::consts::ARCH.into(),
+            logical_cpus: thread::available_parallelism().map_or(1, usize::from),
+            usable_cpus: usable_cpus(),
+            total_memory_mib: None,
+            available_memory_mib: None,
+            under_memory_pressure: false,
+            on_battery: false,
+        };
+        if cfg!(target_os = "macos") {
+            host.total_memory_mib = sysctl("hw.memsize").map(|bytes| bytes / 1_048_576);
+            host.under_memory_pressure =
+                sysctl("kern.memorystatus_vm_pressure_level").is_some_and(|level| level > 1);
+            host.available_memory_mib =
+                output("/usr/bin/vm_stat", &[]).and_then(|text| parse_vm_stat(&text));
+            host.on_battery = output("/usr/bin/pmset", &["-g", "batt"])
+                .is_some_and(|text| text.contains("'Battery Power'"));
+        } else if let Ok(text) = fs::read_to_string("/proc/meminfo") {
+            host.total_memory_mib = parse_meminfo(&text, "MemTotal:");
+            host.available_memory_mib = parse_meminfo(&text, "MemAvailable:");
         }
-        if !self.on_ac_power || self.available_memory_mib < 4_096 || self.swap_used_mib > 3_072 {
-            return 1;
-        }
-        if self.total_memory_mib >= 32_768 && self.logical_cpus >= 10 {
+        host
+    }
+
+    /// True when a second heavy job should not start. An unknown reading counts
+    /// as low, because the only cost is a wait.
+    pub fn memory_is_low(&self) -> bool {
+        self.under_memory_pressure
+            || self
+                .available_memory_mib
+                .is_none_or(|mib| mib < LOW_MEMORY_MIB)
+    }
+
+    /// How many heavy jobs may run at once when the user has not set a number.
+    pub fn default_slots(&self) -> usize {
+        let roomy = self.total_memory_mib.is_some_and(|mib| mib >= 32_768);
+        if roomy && self.logical_cpus >= 10 && !self.on_battery {
             2
         } else {
             1
         }
     }
+}
 
-    /// Returns true only when this host may accept automated remote dev jobs.
-    pub fn eligible_for_automated_remote_jobs(&self) -> bool {
-        !self.hosts_production
-            && self.on_ac_power
-            && self.disk_free_gib >= 20
-            && self.available_memory_mib >= 4_096
+/// How many cores macOS lets programs use right now. It drops when the machine
+/// is hot. Other systems do not report it.
+pub fn usable_cpus() -> Option<usize> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    sysctl("kern.sched_recommended_cores").and_then(count_cores)
+}
+
+/// macOS gives a number with one bit set for each core.
+fn count_cores(mask: u64) -> Option<usize> {
+    usize::try_from(mask.count_ones())
+        .ok()
+        .filter(|count| *count > 0)
+}
+
+/// Why a job is waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    BehindOthers(usize),
+    SlotsBusy,
+    MemoryLow,
+}
+
+/// Decides whether a job may start. `None` means go.
+///
+/// With nothing running, the first job in line always starts, so the queue can
+/// never stall because of something outside it.
+pub fn admit(
+    running: usize,
+    ahead: usize,
+    slots: usize,
+    memory_is_low: impl FnOnce() -> bool,
+) -> Option<Wait> {
+    if ahead > 0 {
+        Some(Wait::BehindOthers(ahead))
+    } else if running == 0 {
+        None
+    } else if running >= slots {
+        Some(Wait::SlotsBusy)
+    } else if memory_is_low() {
+        Some(Wait::MemoryLow)
+    } else {
+        None
     }
 }
 
-/// Minimal host-agnostic job specification (declared in `.oriv-layer.yml`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JobSpec {
-    pub project: String,
-    pub name: String,
-    pub execution: ExecutionMode,
-    pub heavy_build_slots: usize,
-    pub database_isolation: Option<DatabaseIsolation>,
+fn output(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Deterministic, human-readable explanation returned by `oriv-layer explain`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlacementExplanation {
-    pub job: String,
-    pub eligible: bool,
-    pub recommended_slots: usize,
-    pub reasons: Vec<String>,
+fn sysctl(name: &str) -> Option<u64> {
+    output("/usr/sbin/sysctl", &["-n", name])?
+        .trim()
+        .parse()
+        .ok()
 }
 
-/// Evaluates whether a local host can safely run a job right now.
-pub fn explain_local_placement(headroom: &HostHeadroom, job: &JobSpec) -> PlacementExplanation {
-    let mut reasons = Vec::new();
-    let slots = headroom.recommended_heavy_build_slots();
+/// Memory macOS can hand out without swapping: free, speculative, inactive and
+/// purgeable pages. Inactive pages may need compressing, so this is optimistic;
+/// the pressure level covers the case where it is wrong.
+fn parse_vm_stat(text: &str) -> Option<u64> {
+    let page_size: u64 = text
+        .split("page size of ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let pages = |name: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))?
+            .trim()
+            .trim_end_matches('.')
+            .parse()
+            .ok()
+    };
+    let total = pages("Pages free:")?
+        + pages("Pages speculative:")?
+        + pages("Pages inactive:")?
+        + pages("Pages purgeable:")?;
+    Some(total * page_size / 1_048_576)
+}
 
-    if headroom.hosts_production && job.execution == ExecutionMode::Snapshot {
-        reasons.push("host runs production workloads; automated remote snapshots blocked".into());
-    }
-    if headroom.disk_free_gib < 10 {
-        reasons.push(format!(
-            "disk headroom critically low ({} GiB free < 10 GiB minimum)",
-            headroom.disk_free_gib
-        ));
-    }
-    if !headroom.on_ac_power {
-        reasons.push("running on battery; capping concurrency to 1 heavy slot".into());
-    }
-    if job.heavy_build_slots > slots {
-        reasons.push(format!(
-            "requested {} heavy slot(s), but host currently allows {}",
-            job.heavy_build_slots, slots
-        ));
-    }
-
-    let eligible = reasons
-        .iter()
-        .all(|r| !r.contains("blocked") && !r.contains("critically low"))
-        && job.heavy_build_slots <= slots;
-
-    if eligible {
-        reasons.push(format!(
-            "eligible on {}/{} ({} MiB RAM available, {} GiB disk free)",
-            headroom.os, headroom.arch, headroom.available_memory_mib, headroom.disk_free_gib
-        ));
-    }
-
-    PlacementExplanation {
-        job: format!("{}:{}", job.project, job.name),
-        eligible,
-        recommended_slots: slots,
-        reasons,
-    }
+fn parse_meminfo(text: &str, name: &str) -> Option<u64> {
+    let kib: u64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix(name))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kib / 1_024)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn personal_devices_never_allow_automated_reset() {
-        assert!(!DeviceOwnershipClass::Personal.allows_automated_reset());
-        assert!(!DeviceOwnershipClass::Personal.allows_project_reuse());
-        assert!(!DeviceOwnershipClass::ProjectPersistent.allows_automated_reset());
-        assert!(DeviceOwnershipClass::ProjectPersistent.allows_project_reuse());
-        assert!(DeviceOwnershipClass::DisposableTesting.allows_automated_reset());
-    }
-
-    #[test]
-    fn production_host_is_never_eligible_for_automated_remote_jobs() {
-        let prod = HostHeadroom {
-            os: "linux".into(),
-            arch: "x86_64".into(),
-            logical_cpus: 8,
-            total_memory_mib: 16_384,
-            available_memory_mib: 12_000,
-            swap_used_mib: 0,
-            disk_free_gib: 80,
-            on_ac_power: true,
-            hosts_production: true,
-        };
-        assert!(!prod.eligible_for_automated_remote_jobs());
-        assert_eq!(prod.recommended_heavy_build_slots(), 0);
-    }
-
-    #[test]
-    fn battery_laptop_avoids_remote_offload_and_caps_concurrency() {
-        let laptop = HostHeadroom {
+    fn host(total: u64, available: Option<u64>, cpus: usize) -> Host {
+        Host {
             os: "macos".into(),
             arch: "aarch64".into(),
-            logical_cpus: 14,
-            total_memory_mib: 36_864,
-            available_memory_mib: 18_000,
-            swap_used_mib: 256,
-            disk_free_gib: 200,
-            on_ac_power: false,
-            hosts_production: false,
-        };
-        assert!(!laptop.eligible_for_automated_remote_jobs());
-        assert_eq!(laptop.recommended_heavy_build_slots(), 1);
+            logical_cpus: cpus,
+            usable_cpus: Some(cpus),
+            total_memory_mib: Some(total),
+            available_memory_mib: available,
+            under_memory_pressure: false,
+            on_battery: false,
+        }
     }
 
     #[test]
-    fn explain_blocks_snapshot_on_production_host() {
-        let prod = HostHeadroom {
-            os: "linux".into(),
-            arch: "x86_64".into(),
-            logical_cpus: 4,
-            total_memory_mib: 16_384,
-            available_memory_mib: 10_000,
-            swap_used_mib: 0,
-            disk_free_gib: 60,
-            on_ac_power: true,
-            hosts_production: true,
-        };
-        let job = JobSpec {
-            project: "geospatial-api".into(),
-            name: "integration".into(),
-            execution: ExecutionMode::Snapshot,
-            heavy_build_slots: 1,
-            database_isolation: Some(DatabaseIsolation::ExclusiveCluster),
-        };
-        let decision = explain_local_placement(&prod, &job);
-        assert!(!decision.eligible);
+    fn small_or_unplugged_machines_run_one_heavy_job() {
+        assert_eq!(host(16_384, Some(9_000), 10).default_slots(), 1);
+        let mut big = host(36_864, Some(20_000), 14);
+        assert_eq!(big.default_slots(), 2);
+        big.on_battery = true;
+        assert_eq!(big.default_slots(), 1);
+    }
+
+    #[test]
+    fn unknown_memory_counts_as_low() {
+        assert!(host(36_864, None, 14).memory_is_low());
+        assert!(host(36_864, Some(1_000), 14).memory_is_low());
+        assert!(!host(36_864, Some(20_000), 14).memory_is_low());
+    }
+
+    #[test]
+    fn admission_keeps_order_and_never_stalls() {
+        assert_eq!(admit(0, 0, 1, || true), None);
+        assert_eq!(admit(0, 2, 1, || false), Some(Wait::BehindOthers(2)));
+        assert_eq!(admit(1, 0, 1, || false), Some(Wait::SlotsBusy));
+        assert_eq!(admit(1, 0, 2, || true), Some(Wait::MemoryLow));
+        assert_eq!(admit(1, 0, 2, || false), None);
+    }
+
+    #[test]
+    fn parses_memory_readings() {
+        let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+                  Pages free:                    64.\n\
+                  Pages active:                 999.\n\
+                  Pages inactive:                64.\n\
+                  Pages speculative:             64.\n\
+                  Pages purgeable:               64.\n";
+        assert_eq!(parse_vm_stat(vm), Some(4));
+        assert_eq!(parse_vm_stat("nonsense"), None);
+        let mem = "MemTotal:       2048 kB\nMemAvailable:   1024 kB\n";
+        assert_eq!(parse_meminfo(mem, "MemAvailable:"), Some(1));
+    }
+
+    #[test]
+    fn counts_the_cores_in_use() {
+        assert_eq!(count_cores(0b11_1111_1111), Some(10));
+        assert_eq!(count_cores(0b00_1001_1111), Some(6));
+        assert_eq!(count_cores(0), None);
+    }
+
+    #[test]
+    fn this_machine_reports_real_cores() {
+        let host = Host::sample();
+        assert!(
+            host.usable_cpus
+                .is_none_or(|cores| (1..=host.logical_cpus).contains(&cores))
+        );
+    }
+
+    #[test]
+    fn this_machine_reports_real_memory() {
+        let host = Host::sample();
+        assert!(host.total_memory_mib.is_some_and(|mib| mib > 512));
+        assert!(host.available_memory_mib.is_some());
     }
 }

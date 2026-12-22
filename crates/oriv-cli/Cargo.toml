@@ -1,6 +1,6 @@
 [package]
 name = "oriv-cli"
-description = "CLI and stdio MCP server entry point for Oriv Layer"
+description = "The oriv-layer command"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,8 +14,12 @@ path = "src/main.rs"
 
 [dependencies]
 oriv-core.workspace = true
+oriv-detect.workspace = true
+oriv-queue.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+signal-hook.workspace = true
 
 [lints]
 workspace = true

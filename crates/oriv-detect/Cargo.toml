@@ -1,6 +1,6 @@
 [package]
-name = "oriv-leases"
-description = "Node-local lease state machine with generation fencing and safe reconciliation"
+name = "oriv-detect"
+description = "Finds heavy commands in what an agent is about to run"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,8 +9,6 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-oriv-core.workspace = true
-serde.workspace = true
 
 [lints]
 workspace = true

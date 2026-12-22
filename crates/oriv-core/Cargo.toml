@@ -1,6 +1,6 @@
 [package]
 name = "oriv-core"
-description = "Core resource types, isolation tiers, host headroom, and policy models for Oriv Layer"
+description = "Host readings and the rule that decides when a heavy job may start"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
