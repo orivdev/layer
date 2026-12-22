@@ -10,7 +10,7 @@ pub enum Kind {
 }
 
 /// Programs that run another program given in their arguments.
-const RUNNERS: [&str; 19] = [
+const RUNNERS: [&str; 20] = [
     "corepack",
     "env",
     "nice",
@@ -19,6 +19,7 @@ const RUNNERS: [&str; 19] = [
     "gtimeout",
     "nohup",
     "caffeinate",
+    "taskpolicy",
     "stdbuf",
     "arch",
     "xcrun",
@@ -132,20 +133,41 @@ pub fn classify(words: &[&str]) -> Kind {
 
 /// Looks past a runner and its options at the program it starts.
 fn classify_inner(runner: &str, args: &[&str]) -> Kind {
+    let rest = after_options(runner, args);
+    if let ("python" | "python3", ["-m", module, more @ ..]) = (runner, rest) {
+        return if ["pytest", "unittest"].contains(module) {
+            Kind::Heavy((*module).into())
+        } else {
+            classify_inner("", more)
+        };
+    }
+    if rest.is_empty() || rest.len() == args.len() && runner.is_empty() {
+        return Kind::Other;
+    }
+    classify(rest)
+}
+
+/// The command that `nice`, `env` and other runners start in the end.
+pub fn past_runners<'a, 'b>(mut words: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((program, args)) = words.split_first() {
+        let program = program.rsplit('/').next().unwrap_or(program);
+        if !RUNNERS.contains(&program) {
+            break;
+        }
+        words = after_options(program, args);
+    }
+    words
+}
+
+fn after_options<'a, 'b>(runner: &str, args: &'a [&'b str]) -> &'a [&'b str] {
     let mut rest = args;
     while let Some((first, more)) = rest.split_first() {
         match (runner, *first, more.split_first()) {
-            ("python" | "python3", "-m", Some((module, more))) => {
-                return if ["pytest", "unittest"].contains(module) {
-                    Kind::Heavy((*module).into())
-                } else {
-                    classify_inner("", more)
-                };
-            }
+            ("python" | "python3", "-m", Some(_)) => break,
             ("uv" | "poetry", "run", _) | ("bundle", "exec", _) => rest = more,
             // `-n 10` and `-s TERM`: the value goes with the option.
             (
-                "nice" | "timeout" | "gtimeout" | "ionice" | "xcrun" | "caffeinate",
+                "nice" | "timeout" | "gtimeout" | "ionice" | "xcrun" | "caffeinate" | "taskpolicy",
                 option,
                 Some((_, more)),
             ) if ["-n", "-s", "-k", "-c", "-t", "--sdk", "-sdk"].contains(&option) => {
@@ -161,10 +183,7 @@ fn classify_inner(runner: &str, args: &[&str]) -> Kind {
             _ => break,
         }
     }
-    if rest.is_empty() || rest.len() == args.len() && runner.is_empty() {
-        return Kind::Other;
-    }
-    classify(rest)
+    rest
 }
 
 fn docker(program: &str, args: &[&str]) -> Kind {
