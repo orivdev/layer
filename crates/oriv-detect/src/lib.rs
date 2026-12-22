@@ -157,7 +157,8 @@ fn resolve(folder: Option<&Path>, name: &str) -> Option<PathBuf> {
 /// Looks inside `sh -c "..."` and shell scripts. The whole script gets one
 /// place, unless it stays running at the end, as a dev server would.
 fn judge_script(words: &[&str], folder: Option<&Path>, written: &[Written], depth: usize) -> Kind {
-    if depth >= MAX_DEPTH {
+    let words = rules::past_runners(words);
+    if depth >= MAX_DEPTH || words.is_empty() {
         return Kind::Other;
     }
     let read = |path: &str, must_name_shell: bool| {
@@ -292,6 +293,18 @@ mod tests {
             ),
             ("bash -lc 'cd a && go test'", "Q bash -lc 'cd a && go test'"),
             (
+                "(A=3 nice zsh -lc 'npx ng test --watch=false' > w 2>&1; echo $?) & wait",
+                "(A=3 Q nice zsh -lc 'npx ng test --watch=false' > w 2>&1; echo $?) & wait",
+            ),
+            (
+                "env A=1 nice -n 5 sh -c 'go test'",
+                "Q env A=1 nice -n 5 sh -c 'go test'",
+            ),
+            (
+                "taskpolicy -c utility zsh -lc 'go vet'",
+                "Q taskpolicy -c utility zsh -lc 'go vet'",
+            ),
+            (
                 "X=$(git rev-parse HEAD) go build",
                 "X=$(git rev-parse HEAD) Q go build",
             ),
@@ -325,6 +338,10 @@ mod tests {
             "npm run dev &",
             "oriv-layer run -- go test ./...",
             "sh -c 'npm run build && npm start'",
+            "nice sh -c 'npm run build && npm start'",
+            "nice",
+            "nice -n 5 sh",
+            "env A=1",
             // Not understood, so not touched.
             "case $x in a) go test;; esac",
             "echo 'unfinished; go test",
