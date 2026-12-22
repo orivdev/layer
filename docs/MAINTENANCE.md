@@ -9,6 +9,8 @@
 
 CI runs formatting, Clippy and all tests on macOS and Ubuntu.
 
+GitHub sometimes has no free Mac and drops the job. `retry-no-machine.yml` starts such a run again, up to six attempts in all, and leaves real failures alone. After a merge, CI skips the tests if the pull request already passed them on exactly the same code.
+
 ## Rules
 
 - No `unsafe` code. The workspace forbids it.
