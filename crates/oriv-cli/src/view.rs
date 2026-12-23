@@ -62,8 +62,11 @@ pub fn status(as_json: bool) -> io::Result<()> {
             State::Orphaned => ("running (its oriv-layer was killed)", job.started_at_ms),
         };
         let since = since.map_or("unknown time".into(), |at| duration(now.saturating_sub(at)));
+        let usual = job.typical_ms.map_or(String::new(), |ms| {
+            format!(" (usually takes {})", duration(ms))
+        });
         println!(
-            "  #{} {} in {}: {state} for {since}",
+            "  #{} {} in {}: {state} for {since}{usual}",
             job.id, job.label, job.project
         );
     }

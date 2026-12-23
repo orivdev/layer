@@ -22,6 +22,12 @@ pub use process::{
 };
 
 const HISTORY_LIMIT_BYTES: u64 = 1_048_576;
+/// Jobs that usually finish within this time go before longer ones.
+const QUICK_MS: u64 = 120_000;
+/// Once quick jobs have taken this much time from a longer one, it goes next.
+const MAX_PASSED_MS: u64 = 600_000;
+/// How many earlier runs say how long a job usually takes.
+const TYPICAL_RUNS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -42,6 +48,26 @@ pub struct Job {
     pub queued_at_ms: u64,
     pub started_at_ms: Option<u64>,
     pub command: Option<ProcessId>,
+    /// How long this job usually runs, if it has run before.
+    #[serde(default)]
+    pub typical_ms: Option<u64>,
+    /// How much time quick jobs that arrived later have taken from this one.
+    #[serde(default)]
+    pub passed_ms: u64,
+}
+
+impl Job {
+    /// Only a job known to be quick counts. A wrong guess would hold up others.
+    fn is_quick(&self) -> bool {
+        self.typical_ms.is_some_and(|ms| ms <= QUICK_MS)
+    }
+
+    /// Lowest goes first: quick jobs and those passed for long enough, then the
+    /// rest, each in the order they arrived.
+    fn place(&self) -> (bool, u64) {
+        let lets_others_pass = !self.is_quick() && self.passed_ms < MAX_PASSED_MS;
+        (lets_others_pass, self.id)
+    }
 }
 
 /// One finished job, kept so the user can see whether the queue is worth it.
@@ -81,10 +107,12 @@ impl Queue {
         &self.dir
     }
 
-    /// Adds a job to the back of the line.
+    /// Adds a job to the line.
     pub fn join(&self, label: &str, project: &str) -> io::Result<Ticket> {
         let _guard = self.guard()?;
         let id = self.next_id()?;
+        // Without a history the job just keeps its place in line.
+        let typical_ms = typical_ms(&self.read_history().unwrap_or_default(), label, project);
         let lock = open_private(&self.dir.join(format!("{id}.lock")))?;
         lock.lock()?;
         let ticket = Ticket {
@@ -97,6 +125,8 @@ impl Queue {
                 queued_at_ms: now_ms(),
                 started_at_ms: None,
                 command: None,
+                typical_ms,
+                passed_ms: 0,
             },
             _lock: lock,
         };
@@ -129,6 +159,10 @@ impl Queue {
     /// Finished jobs, oldest first. Damaged lines are skipped.
     pub fn history(&self) -> io::Result<Vec<Finished>> {
         let _guard = self.guard()?;
+        self.read_history()
+    }
+
+    fn read_history(&self) -> io::Result<Vec<Finished>> {
         let mut entries = Vec::new();
         for path in [self.dir.join("history.old.jsonl"), self.history_path()] {
             match fs::read_to_string(path) {
@@ -203,6 +237,8 @@ impl Queue {
                     queued_at_ms: 0,
                     started_at_ms: None,
                     command: None,
+                    typical_ms: None,
+                    passed_ms: 0,
                 }),
                 (false, Some(mut job)) if is_running(job.command.as_ref()) => {
                     job.state = State::Orphaned;
@@ -268,8 +304,13 @@ impl Ticket {
     ) -> io::Result<Result<(), (Wait, Vec<Job>)>> {
         let _guard = self.queue.guard()?;
         let mut others = self.queue.scan()?;
+        // Jobs that pass us note it in our file.
+        if let Some(saved) = others.iter().find(|job| job.id == self.job.id) {
+            self.job.passed_ms = saved.passed_ms;
+        }
         others.retain(|job| job.id != self.job.id);
-        let waiting_ahead = |job: &Job| job.state == State::Waiting && job.id < self.job.id;
+        let place = self.job.place();
+        let waiting_ahead = |job: &Job| job.state == State::Waiting && job.place() < place;
         let ahead = others.iter().filter(|job| waiting_ahead(job)).count();
         let running = others
             .iter()
@@ -280,6 +321,13 @@ impl Ticket {
             return Ok(Err((wait, others)));
         }
         self.mark_started()?;
+        let passed = others
+            .iter_mut()
+            .filter(|job| job.state == State::Waiting && job.id < self.job.id);
+        for job in passed {
+            job.passed_ms += self.job.typical_ms.unwrap_or(0);
+            self.queue.write(job)?;
+        }
         Ok(Ok(()))
     }
 
@@ -310,6 +358,24 @@ impl Drop for Ticket {
             self.queue.remove(self.job.id);
         }
     }
+}
+
+/// The middle of the latest successful runs, from the same project if it has
+/// any. Failed runs often stop early, so they say little.
+fn typical_ms(history: &[Finished], label: &str, project: &str) -> Option<u64> {
+    let runs = |same_project: bool| {
+        let mut times: Vec<u64> = history
+            .iter()
+            .rev()
+            .filter(|run| run.label == label && run.exit_code == 0)
+            .filter(|run| !same_project || run.project == project)
+            .take(TYPICAL_RUNS)
+            .map(|run| run.ran_ms)
+            .collect();
+        times.sort_unstable();
+        times.get(times.len() / 2).copied()
+    };
+    runs(true).or_else(|| runs(false))
 }
 
 /// If `ps` cannot be asked, assume the command is alive: waiting is safer than
@@ -386,6 +452,82 @@ mod tests {
         assert_eq!(start(&mut third, 1), Ok(()));
         drop(third);
         assert_eq!(scratch.0.jobs().unwrap(), []);
+    }
+
+    fn finished(label: &str, project: &str, ran_ms: u64, exit_code: u8) -> Finished {
+        Finished {
+            at_ms: 0,
+            label: label.into(),
+            project: project.into(),
+            waited_ms: 0,
+            ran_ms,
+            exit_code,
+            observed: false,
+            was_blocked: false,
+            fewest_cores: None,
+            short_of_cores_ms: 0,
+        }
+    }
+
+    #[test]
+    fn quick_jobs_go_first_until_a_longer_one_has_waited_enough() {
+        let scratch = Scratch::new();
+        let minutes = |count: u64| count * 60_000;
+        for (label, ran_ms) in [("quick", minutes(2)), ("long", minutes(30))] {
+            scratch.0.record(&finished(label, "p", ran_ms, 0)).unwrap();
+        }
+        let mut running = scratch.0.join("long", "p").unwrap();
+        assert_eq!(start(&mut running, 1), Ok(()));
+        let mut long = scratch.0.join("long", "p").unwrap();
+        let mut unknown = scratch.0.join("never seen", "p").unwrap();
+        let mut quick: Vec<Ticket> = (0..6)
+            .map(|_| scratch.0.join("quick", "p").unwrap())
+            .collect();
+        let mut last = quick.pop().unwrap();
+
+        // Nobody interrupts a running job.
+        assert_eq!(start(&mut quick[0], 1), Err(Wait::SlotsBusy));
+        drop(running);
+        assert_eq!(start(&mut quick[1], 1), Err(Wait::BehindOthers(1)));
+        for mut job in quick {
+            assert!(matches!(start(&mut long, 1), Err(Wait::BehindOthers(_))));
+            assert_eq!(start(&mut job, 1), Ok(()));
+        }
+
+        // Five quick jobs took ten minutes, so now the longer ones go.
+        assert_eq!(start(&mut last, 1), Err(Wait::BehindOthers(2)));
+        assert_eq!(start(&mut unknown, 1), Err(Wait::BehindOthers(1)));
+        assert_eq!(start(&mut long, 1), Ok(()));
+        drop(long);
+        assert_eq!(start(&mut last, 1), Err(Wait::BehindOthers(1)));
+        assert_eq!(start(&mut unknown, 1), Ok(()));
+        drop(unknown);
+        assert_eq!(start(&mut last, 1), Ok(()));
+    }
+
+    #[test]
+    fn usual_time_comes_from_successful_runs_in_the_same_project() {
+        let history = [
+            finished("test", "a", 10, 0),
+            finished("test", "a", 900, 0),
+            finished("test", "a", 30, 0),
+            finished("test", "a", 1, 1),
+            finished("test", "b", 5_000, 0),
+            finished("broken", "a", 1, 1),
+        ];
+        assert_eq!(typical_ms(&history, "test", "a"), Some(30));
+        assert_eq!(typical_ms(&history, "test", "b"), Some(5_000));
+        assert_eq!(typical_ms(&history, "test", "new"), Some(900));
+        assert_eq!(typical_ms(&history, "broken", "a"), None);
+        assert_eq!(typical_ms(&history, "other", "a"), None);
+    }
+
+    #[test]
+    fn reads_jobs_written_by_an_older_version() {
+        let old = r#"{"id":1,"state":"waiting","label":"a","project":"p",
+            "queued_at_ms":1,"started_at_ms":null,"command":null}"#;
+        let job: Job = serde_json::from_str(old).unwrap();
+        assert_eq!((job.typical_ms, job.passed_ms), (None, 0));
     }
 
     #[test]

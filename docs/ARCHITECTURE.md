@@ -28,7 +28,7 @@ There is one known gap. If `oriv-layer` is killed with `SIGKILL` in the few mill
 
 ## When a job may start
 
-1. Jobs ahead of it in line go first.
+1. Jobs ahead of it in line go first. The line is in order of arrival, except that jobs known to be quick go before longer ones. Quick means the middle of the last 8 successful runs took 2 minutes or less. A job that has never run before is not treated as quick, and a running job is never interrupted. Once quick jobs have taken 10 minutes from a longer job, it goes next.
 2. If nothing is running, it starts. This holds even when memory is low, so the queue can never stall because of something outside it.
 3. If all slots are taken, it waits.
 4. If a slot is free but memory is low, it waits. An unknown reading counts as low.

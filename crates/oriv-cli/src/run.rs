@@ -201,7 +201,7 @@ impl Cores {
 }
 
 enum Turn {
-    Ours(Place),
+    Ours(Box<Place>),
     /// We are part of a job that already has a place.
     Nested,
     GaveUp(u8),
@@ -273,12 +273,12 @@ fn wait_for_turn(
                     duration(millis(arrived.elapsed()))
                 );
             }
-            return Ok(Turn::Ours(place));
+            return Ok(Turn::Ours(Box::new(place)));
         };
         place.was_blocked = true;
         if place.observed {
             place.ticket.start_now()?;
-            return Ok(Turn::Ours(place));
+            return Ok(Turn::Ours(Box::new(place)));
         }
         let left = options
             .max_wait
