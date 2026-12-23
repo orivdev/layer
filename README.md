@@ -17,7 +17,7 @@ oriv-layer run -- cargo test --workspace
 
 Or [add a hook](docs/HOOKS.md) and Claude Code, Codex and Antigravity do this by themselves.
 
-- **Fair:** jobs start in the order they arrived, across terminals, projects and agents.
+- **Fair:** jobs start in the order they arrived, across terminals, projects and agents. Jobs that usually finish within 2 minutes go first, but can hold up a longer one for about 10 minutes at most.
 - **Crash-safe:** if a job or its agent is killed, its place frees up by itself. If only the wrapper dies, the job keeps its place until it really ends.
 - **Transparent:** output and exit codes pass through, and waiting jobs say what they are waiting for every 20 seconds.
 - **No background service.** It is one program and a folder, `~/.oriv-layer`.
