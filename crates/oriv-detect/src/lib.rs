@@ -5,6 +5,7 @@
 mod rules;
 mod shell;
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -46,7 +47,11 @@ pub fn rewrite(text: &str, folder: &Path, prefix: impl Fn(&str) -> String) -> Op
 pub fn find(text: &str, folder: &Path) -> Vec<Heavy> {
     let mut found: Vec<Heavy> = Vec::new();
     let mut piped_statement = None;
-    for judged in judge(text, Some(folder), 0) {
+    let start = Place {
+        folder: Some(folder.to_path_buf()),
+        values: HashMap::new(),
+    };
+    for judged in judge(text, start, 0) {
         let Kind::Heavy(label) = judged.kind else {
             continue;
         };
@@ -63,6 +68,15 @@ pub fn find(text: &str, folder: &Path) -> Vec<Heavy> {
     found
 }
 
+/// What is known about where a command runs.
+#[derive(Default)]
+struct Place {
+    /// `None` once a `cd` goes somewhere we cannot know.
+    folder: Option<PathBuf>,
+    /// Plain values the text set itself, as in `S=/some/folder`.
+    values: HashMap<String, String>,
+}
+
 struct Judged {
     at: usize,
     kind: Kind,
@@ -71,24 +85,41 @@ struct Judged {
     background: bool,
 }
 
-fn judge(text: &str, folder: Option<&Path>, depth: usize) -> Vec<Judged> {
+fn judge(text: &str, mut place: Place, depth: usize) -> Vec<Judged> {
     let Some(script) = shell::parse(text) else {
         return Vec::new();
     };
-    // `None` once a `cd` goes somewhere we cannot know.
-    let mut folder = folder.map(Path::to_path_buf);
     let mut judged = Vec::new();
     for command in &script.commands {
         let Some((at, words)) = program_words(command) else {
+            // Only `NAME=value`, so the value stays for later commands.
+            for word in &command.words {
+                place.remember(&word.text);
+            }
             continue;
         };
-        if words[0] == "cd" {
-            folder = change_folder(folder.as_deref(), &words[1..]);
-            continue;
+        match words[0] {
+            "cd" => {
+                place.folder = place.change_folder(&words[1..]);
+                continue;
+            }
+            "export" => {
+                for word in &words[1..] {
+                    place.remember(word);
+                }
+                continue;
+            }
+            // Its value is different each time round.
+            "for" | "select" | "read" | "unset" => {
+                for name in &words[1..] {
+                    place.values.remove(*name);
+                }
+            }
+            _ => {}
         }
         let mut kind = classify(&words);
         if kind == Kind::Other {
-            kind = judge_script(&words, folder.as_deref(), &script.written, depth);
+            kind = judge_script(&words, &place, &script.written, depth);
         }
         judged.push(Judged {
             at,
@@ -126,37 +157,71 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-fn change_folder(from: Option<&Path>, args: &[&str]) -> Option<PathBuf> {
-    match args {
-        [target] if !target.starts_with('-') => resolve(from, target),
-        _ => None,
+impl Place {
+    fn remember(&mut self, assignment: &str) {
+        let Some((name, value)) = assignment.split_once('=') else {
+            return;
+        };
+        match self.fill_in(value) {
+            Some(value) if !value.is_empty() => {
+                self.values.insert(name.into(), value);
+            }
+            _ => {
+                self.values.remove(name);
+            }
+        }
     }
-}
 
-/// The real path of a file name in the text, if it can be known.
-fn resolve(folder: Option<&Path>, name: &str) -> Option<PathBuf> {
-    let home = |rest: &str| Some(PathBuf::from(std::env::var_os("HOME")?).join(rest));
-    if let Some(rest) = ["~/", "$HOME/", "${HOME}/"]
-        .iter()
-        .find_map(|start| name.strip_prefix(start))
-    {
-        return (!rest.contains(['$', '`'])).then(|| home(rest)).flatten();
+    /// Replaces `$NAME` and `${NAME}`. `None` if any part is not known.
+    fn fill_in(&self, text: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(['$', '`']) {
+            out.push_str(&rest[..at]);
+            let after = rest[at..].strip_prefix('$')?;
+            let (name, more) = if let Some(inner) = after.strip_prefix('{') {
+                inner.split_once('}')?
+            } else {
+                let end = after
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(after.len());
+                after.split_at(end)
+            };
+            match self.values.get(name) {
+                Some(value) => out.push_str(value),
+                None if name == "HOME" => out.push_str(&std::env::var("HOME").ok()?),
+                None => return None,
+            }
+            rest = more;
+        }
+        out.push_str(rest);
+        Some(out)
     }
-    if name == "~" || name == "$HOME" {
-        return home("");
+
+    fn change_folder(&self, args: &[&str]) -> Option<PathBuf> {
+        match args {
+            [target] if !target.starts_with('-') => self.resolve(target),
+            _ => None,
+        }
     }
-    if name.starts_with('~') || name.contains(['$', '`']) {
-        return None;
+
+    /// The real path of a file name in the text, if it can be known.
+    fn resolve(&self, name: &str) -> Option<PathBuf> {
+        let name = self.fill_in(name)?;
+        if let Some(rest) = name.strip_prefix('~') {
+            let rest = rest.strip_prefix('/').or(rest.is_empty().then_some(""))?;
+            return Some(PathBuf::from(std::env::var_os("HOME")?).join(rest));
+        }
+        if name.starts_with('/') {
+            return Some(name.into());
+        }
+        Some(self.folder.as_ref()?.join(name))
     }
-    if name.starts_with('/') {
-        return Some(name.into());
-    }
-    Some(folder?.join(name))
 }
 
 /// Looks inside `sh -c "..."` and shell scripts. The whole script gets one
 /// place, unless it stays running at the end, as a dev server would.
-fn judge_script(words: &[&str], folder: Option<&Path>, written: &[Written], depth: usize) -> Kind {
+fn judge_script(words: &[&str], place: &Place, written: &[Written], depth: usize) -> Kind {
     let words = rules::past_runners(words);
     if depth >= MAX_DEPTH || words.is_empty() {
         return Kind::Other;
@@ -167,13 +232,20 @@ fn judge_script(words: &[&str], folder: Option<&Path>, written: &[Written], dept
         // A script made earlier in this same text is not on disk yet.
         match written.iter().rev().find(same) {
             Some(file) => shell_script(&file.text, must_name_shell).then(|| file.text.clone()),
-            None => read_script(&resolve(folder, path)?, must_name_shell),
+            None => read_script(&place.resolve(path)?, must_name_shell),
         }
     };
     let name = words[0].rsplit('/').next().unwrap_or(words[0]);
+    let mut inside = Place {
+        folder: place.folder.clone(),
+        values: HashMap::new(),
+    };
     let (text, label) = if SHELLS.contains(&name) {
         match shell_target(&words[1..]) {
-            Some(Target::Text(text)) => (text.to_owned(), None),
+            Some(Target::Text(text)) => {
+                inside.values.clone_from(&place.values);
+                (text.to_owned(), None)
+            }
             Some(Target::File(path)) => match read(path, false) {
                 Some(text) => (text, file_name(path)),
                 None => return Kind::Other,
@@ -190,7 +262,7 @@ fn judge_script(words: &[&str], folder: Option<&Path>, written: &[Written], dept
     };
 
     let mut heavy = None;
-    for command in judge(&text, folder, depth + 1) {
+    for command in judge(&text, inside, depth + 1) {
         match command.kind {
             Kind::LongLived if !command.background => return Kind::LongLived,
             Kind::Heavy(inner) => heavy = heavy.or(Some(inner)),
@@ -380,15 +452,21 @@ mod tests {
     #[test]
     fn knows_where_home_is() {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let here = Some(Path::new("/here"));
-        assert_eq!(resolve(here, "~/a b"), Some(home.join("a b")));
-        assert_eq!(resolve(None, "$HOME/a"), Some(home.join("a")));
-        assert_eq!(resolve(None, "/a"), Some("/a".into()));
-        assert_eq!(resolve(here, "a"), Some("/here/a".into()));
-        for unknown in ["~someone/a", "$X/a", "~/$X"] {
-            assert_eq!(resolve(here, unknown), None, "{unknown}");
+        let here = Place {
+            folder: Some("/here".into()),
+            ..Place::default()
+        };
+        let lost = Place::default();
+        assert_eq!(here.resolve("~/a b"), Some(home.join("a b")));
+        assert_eq!(lost.resolve("$HOME/a"), Some(home.join("a")));
+        assert_eq!(lost.resolve("${HOME}/a"), Some(home.join("a")));
+        assert_eq!(lost.resolve("~"), Some(home));
+        assert_eq!(lost.resolve("/a"), Some("/a".into()));
+        assert_eq!(here.resolve("a"), Some("/here/a".into()));
+        for unknown in ["~someone/a", "$X/a", "~/$X", "$(pwd)/a", "`pwd`", "/a/$1"] {
+            assert_eq!(here.resolve(unknown), None, "{unknown}");
         }
-        assert_eq!(resolve(None, "a"), None);
+        assert_eq!(lost.resolve("a"), None);
     }
 
     #[test]
@@ -428,6 +506,27 @@ mod tests {
         );
         assert_eq!(labels("./scripts/outer.sh"), ["outer.sh"]);
         assert_eq!(labels("./scripts/e2e.sh"), ["e2e.sh"]);
+        let place = dir.display();
+        for heavy in [
+            format!("S={place}; cd $S/scripts; ./check.sh > $S/log 2>&1; echo exit $?"),
+            format!("S='{place}'\nset -o pipefail\n\"${{S}}/scripts/check.sh\" a"),
+            format!("A={place} B=$A/scripts && for c in x y; do echo $c; done && bash $B/check.sh"),
+            format!("export S={place}; cd /elsewhere; cd \"$S\" && scripts/check.sh"),
+            format!("S={place}; bash -c \"cd $S && scripts/check.sh\""),
+        ] {
+            let found = labels(&heavy);
+            assert!(found.len() == 1, "{heavy}: {found:?}");
+        }
+        for unknown in [
+            format!("S={place}; S=$(pwd); $S/scripts/check.sh"),
+            format!("S={place} true; $S/scripts/check.sh"),
+            format!("S={place}; for S in a b; do $S/scripts/check.sh; done"),
+            format!("S={place}; ${{S:-x}}/scripts/check.sh"),
+            format!("S={place}; $SS/scripts/check.sh"),
+            format!("S=; cd {place}; $S/scripts/check.sh"),
+        ] {
+            assert!(labels(&unknown).is_empty(), "{unknown}");
+        }
         for light in [
             "./scripts/loop.sh",
             "./scripts/dev.sh",
