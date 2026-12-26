@@ -12,7 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use oriv_core::{Host, Wait, usable_cpus};
-use oriv_queue::{Finished, Job, ProcessId, Queue, State, Ticket, now_ms, process_tree};
+use oriv_queue::{
+    Finished, Job, ProcessId, Queue, State, Ticket, now_ms, process_tree, time_left_ms,
+};
 use rustix::process::{Pid, Signal, kill_process};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
@@ -23,6 +25,8 @@ use crate::{Config, open_queue};
 const JOB_VARIABLE: &str = "ORIV_LAYER_JOB";
 /// "Try again later", as in `sysexits.h`.
 const EXIT_NOT_OUR_TURN: u8 = 75;
+/// The same as `timeout`.
+const EXIT_TIME_LIMIT: u8 = 124;
 
 const QUEUE_CHECK: Duration = Duration::from_millis(250);
 const EXIT_CHECK: Duration = Duration::from_millis(50);
@@ -36,6 +40,8 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 pub struct Options {
     label: Option<String>,
     max_wait: Option<Duration>,
+    /// Counts only while the command runs, not while it waits.
+    time_limit: Option<Duration>,
     observe: bool,
     fail_open: bool,
     command: Vec<OsString>,
@@ -54,6 +60,7 @@ impl Options {
         let mut options = Self {
             label: None,
             max_wait: None,
+            time_limit: None,
             observe: false,
             fail_open: false,
             command,
@@ -72,6 +79,14 @@ impl Options {
                 Some("--max-wait") => {
                     let secs = value()?.parse().map_err(|_| "--max-wait needs seconds")?;
                     options.max_wait = Some(Duration::from_secs(secs));
+                }
+                Some("--time-limit") => {
+                    let secs = value()?
+                        .parse()
+                        .ok()
+                        .filter(|secs| *secs > 0)
+                        .ok_or("--time-limit needs seconds")?;
+                    options.time_limit = Some(Duration::from_secs(secs));
                 }
                 _ => return Err(format!("unknown option {}", flag.display())),
             }
@@ -103,7 +118,7 @@ pub fn run(options: &Options) -> io::Result<u8> {
     };
     let Some(mut place) = place else {
         return Ok(match spawn(options, None) {
-            Ok(child) => exit_code(supervise(child, &signals, || {})?),
+            Ok(child) => supervise(child, &signals, options.time_limit, || {})?,
             Err(code) => code,
         });
     };
@@ -117,32 +132,13 @@ pub fn run(options: &Options) -> io::Result<u8> {
             if let Err(err) = place.ticket.set_command(child.id()) {
                 eprintln!("oriv-layer: could not record the command: {err}");
             }
-            exit_code(supervise(child, &signals, || cores.check())?)
+            supervise(child, &signals, options.time_limit, || cores.check())?
         }
         Err(code) => code,
     };
 
     cores.settle(Instant::now());
-    let job = place.ticket.job().clone();
-    drop(place.ticket);
-    let entry = Finished {
-        at_ms: now_ms(),
-        waited_ms: job
-            .started_at_ms
-            .unwrap_or(job.queued_at_ms)
-            .saturating_sub(job.queued_at_ms),
-        ran_ms: millis(started.elapsed()),
-        label: job.label,
-        project: job.project,
-        exit_code: code,
-        observed: place.observed,
-        was_blocked: place.was_blocked,
-        fewest_cores: cores.fewest,
-        short_of_cores_ms: millis(cores.short),
-    };
-    if let Err(err) = place.queue.record(&entry) {
-        eprintln!("oriv-layer: could not save the history: {err}");
-    }
+    place.finish(code, Some((started.elapsed(), &cores)));
     Ok(code)
 }
 
@@ -153,6 +149,35 @@ struct Place {
     observed: bool,
     was_blocked: bool,
     logical_cpus: usize,
+}
+
+impl Place {
+    /// Gives the turn back and saves what happened. Without `ran`, the job was
+    /// stopped before its turn came.
+    fn finish(self, code: u8, ran: Option<(Duration, &Cores)>) {
+        let job = self.ticket.job().clone();
+        drop(self.ticket);
+        let now = now_ms();
+        let entry = Finished {
+            at_ms: now,
+            waited_ms: job
+                .started_at_ms
+                .unwrap_or(now)
+                .saturating_sub(job.queued_at_ms),
+            ran_ms: ran.map_or(0, |(time, _)| millis(time)),
+            label: job.label,
+            project: job.project,
+            exit_code: code,
+            observed: self.observed,
+            was_blocked: self.was_blocked,
+            fewest_cores: ran.and_then(|(_, cores)| cores.fewest),
+            short_of_cores_ms: ran.map_or(0, |(_, cores)| millis(cores.short)),
+            never_ran: ran.is_none(),
+        };
+        if let Err(err) = self.queue.record(&entry) {
+            eprintln!("oriv-layer: could not save the history: {err}");
+        }
+    }
 }
 
 /// Notes how long a job runs while the system holds cores back.
@@ -258,7 +283,9 @@ fn wait_for_turn(
     let mut last_message: Option<Instant> = None;
     loop {
         if let Some(signal) = signals.received() {
-            return Ok(Turn::GaveUp(signal_code(signal)));
+            let code = signal_code(signal);
+            place.finish(code, None);
+            return Ok(Turn::GaveUp(code));
         }
         if host_read.elapsed() >= HOST_READING_AGE {
             host = Host::sample();
@@ -288,6 +315,7 @@ fn wait_for_turn(
                 "oriv-layer: still not our turn after {}, so the command was NOT run",
                 duration(millis(arrived.elapsed()))
             );
+            place.finish(EXIT_NOT_OUR_TURN, None);
             return Ok(Turn::GaveUp(EXIT_NOT_OUR_TURN));
         }
         if last_message.is_none_or(|at| at.elapsed() >= REMINDER) {
@@ -310,12 +338,17 @@ fn explain(wait: Wait, in_the_way: &[Job]) -> String {
         })
         .collect();
     let running = running.join(", ");
+    // Short waits need no guess, and unknown jobs give none.
+    let left = match time_left_ms(in_the_way) {
+        0..60_000 => String::new(),
+        ms => format!(", roughly {} to go", duration(ms)),
+    };
     match wait {
         Wait::BehindOthers(ahead) if running.is_empty() => {
-            format!("waiting behind {ahead} other job(s)")
+            format!("waiting behind {ahead} other job(s){left}")
         }
         Wait::BehindOthers(ahead) => {
-            format!("waiting behind {ahead} other job(s); running now: {running}")
+            format!("waiting behind {ahead} other job(s){left}; running now: {running}")
         }
         Wait::SlotsBusy => format!("waiting, next in line; running now: {running}"),
         Wait::MemoryLow => format!("waiting for free memory; running now: {running}"),
@@ -340,19 +373,29 @@ fn spawn(options: &Options, job: Option<OsString>) -> Result<Child, u8> {
     })
 }
 
-/// Waits for the command, calling `meanwhile` often. If we are told to stop,
-/// stops everything it started.
+/// Waits for the command, calling `meanwhile` often, and gives its exit code.
+/// If we are told to stop or its time is up, stops everything it started.
 fn supervise(
     mut child: Child,
     signals: &Signals,
+    time_limit: Option<Duration>,
     mut meanwhile: impl FnMut(),
-) -> io::Result<ExitStatus> {
+) -> io::Result<u8> {
+    let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(status);
+            return Ok(exit_code(status));
         }
         if let Some(signal) = signals.received() {
-            return stop(child, signal, signals);
+            return stop(child, signal, signals).map(exit_code);
+        }
+        if let Some(limit) = time_limit.filter(|limit| started.elapsed() >= *limit) {
+            eprintln!(
+                "oriv-layer: stopped after running for {}, its time limit (waiting did not count)",
+                duration(millis(limit))
+            );
+            stop(child, SIGTERM, signals)?;
+            return Ok(EXIT_TIME_LIMIT);
         }
         meanwhile();
         thread::sleep(EXIT_CHECK);
@@ -463,7 +506,8 @@ mod tests {
 
     #[test]
     fn reads_options_before_the_dashes_only() {
-        let options = parse("--label build --max-wait 5 -- make --observe").unwrap();
+        let options = parse("--label build --max-wait 5 --time-limit 9 -- make --observe").unwrap();
+        assert_eq!(options.time_limit, Some(Duration::from_secs(9)));
         assert_eq!(options.label(), "build");
         assert_eq!(options.max_wait, Some(Duration::from_secs(5)));
         assert!(!options.observe);
@@ -473,6 +517,7 @@ mod tests {
             "--",
             "--nope -- make",
             "--max-wait x -- make",
+            "--time-limit 0 -- make",
             "--label -- make",
         ] {
             assert!(parse(bad).is_err(), "{bad}");

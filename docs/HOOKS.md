@@ -51,6 +51,10 @@ Put this in `~/.oriv-layer/config.json`. Nothing waits, and `oriv-layer report` 
 
 To leave some projects alone, add `"skip_folders": ["/full/path"]`.
 
+## When the line is long
+
+With 3 or more jobs in the line, or 10 minutes of work, Claude Code gets a short note with its command: how long the line is, and whether the same kind of job is already waiting. The command still runs. Codex and Antigravity only see the messages from `oriv-layer run`.
+
 ## What counts as heavy
 
 Builds, tests and type checks from Xcode, Swift, Cargo, Go, Node tools, Python, Gradle, Maven, .NET, Flutter, CMake, Make and Docker. Scripts are read too, including one written earlier in the same command. The list is in [`rules.rs`](../crates/oriv-detect/src/rules.rs).
@@ -66,7 +70,7 @@ Run a build through the agent, then `oriv-layer report`. `oriv-layer status` als
 - **Codex's sandbox** cannot write to `~/.oriv-layer`, so commands run without the queue and say so. Add that folder to `writable_roots` under `[sandbox_workspace_write]` in Codex's `config.toml`, or use full access. The sandbox also hides process details, so if `oriv-layer` itself is killed there, its place frees up early.
 - **Permission rules** may no longer match. A rule that allows `go test` sees `oriv-layer run ... go test` instead. In Codex, the hook has to answer "allow" for its change to count.
 - **Not seen:** work started by shell functions, Python or Node scripts, over SSH, by Xcode itself, or typed in your own terminal.
-- **Waiting counts towards a tool's time limit.** Claude Code moves a slow command to the background instead of stopping it.
+- **Waiting counts towards a tool's time limit.** For background commands in Claude Code, the hook raises that limit to 2 hours and passes the original one to `run --time-limit`, which counts running time only. Claude Code moves slow commands in front to the background instead of stopping them. Codex and Antigravity keep their own limits.
 
 ## Remove it
 

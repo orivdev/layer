@@ -134,6 +134,7 @@ fn heavy_label(program: &Program) -> Option<String> {
 
 pub fn report(as_json: bool) -> io::Result<()> {
     let history = open_queue()?.history()?;
+    let never_ran = history.iter().filter(|job| job.never_ran).count();
     let blocked: Vec<&Finished> = history.iter().filter(|job| job.was_blocked).collect();
     let observed = history.iter().filter(|job| job.observed).count();
     let short: Vec<&Finished> = history
@@ -146,8 +147,9 @@ pub fn report(as_json: bool) -> io::Result<()> {
     let longest = history.iter().map(|job| job.waited_ms).max().unwrap_or(0);
     if as_json {
         let summary = json!({
-            "jobs": history.len(),
+            "jobs": history.len() - never_ran,
             "observed": observed,
+            "never_ran": never_ran,
             "blocked": blocked.len(),
             "short_of_cores": short.len(),
             "short_of_cores_ms": short_ms,
@@ -159,7 +161,7 @@ pub fn report(as_json: bool) -> io::Result<()> {
         println!("{}", serde_json::to_string_pretty(&summary)?);
         return Ok(());
     }
-    println!("Jobs finished:        {}", history.len());
+    println!("Jobs finished:        {}", history.len() - never_ran);
     println!("Arrived while busy:   {}", blocked.len());
     println!(
         "Short of cores:       {} (for {} of {} run)",
@@ -169,6 +171,9 @@ pub fn report(as_json: bool) -> io::Result<()> {
     );
     println!("Total time waited:    {}", duration(waited));
     println!("Longest single wait:  {}", duration(longest));
+    if never_ran > 0 {
+        println!("Stopped while waiting: {never_ran} (never started)");
+    }
     if observed > 0 {
         println!("Observed, not queued: {observed}");
     }

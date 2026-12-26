@@ -17,7 +17,7 @@
 | `<id>.lock` | Kept locked by the `oriv-layer` process that owns job `<id>` |
 | `<id>.json` | The job's label, project, state and command process |
 | `last-id` | Highest number used, so numbers are never reused |
-| `history.jsonl` | Finished jobs, for `oriv-layer report` |
+| `history.jsonl` | Finished jobs, and jobs stopped while they waited, for `oriv-layer report` |
 | `config.json` | Optional user settings |
 
 **Why file locks.** The operating system releases a lock when its process ends for any reason. A held lock therefore proves the owner is alive, with no heartbeats, timeouts or cleanup service. A sleeping laptop is not a special case either: the process still exists, so the lock is still held.
@@ -28,7 +28,7 @@ There is one known gap. If `oriv-layer` is killed with `SIGKILL` in the few mill
 
 ## When a job may start
 
-1. Jobs ahead of it in line go first. The line is in order of arrival, except that jobs known to be quick go before longer ones. Quick means the middle of the last 8 successful runs took 2 minutes or less. A job that has never run before is not treated as quick, and a running job is never interrupted. Once quick jobs have taken 10 minutes from a longer job, it goes next.
+1. Jobs ahead of it in line go first. The line is in order of arrival, except that jobs known to be quick go before longer ones. Quick means it has succeeded before and none of its last 8 runs took over 2 minutes, failed ones included. A running job is never interrupted. Once quick jobs have taken 10 minutes from a longer job, it goes next. That counts the time they really took, so only the last one can push it past 10 minutes.
 2. If nothing is running, it starts. This holds even when memory is low, so the queue can never stall because of something outside it.
 3. If all slots are taken, it waits.
 4. If a slot is free but memory is low, it waits. An unknown reading counts as low.
