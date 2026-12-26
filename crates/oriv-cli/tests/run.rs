@@ -206,6 +206,54 @@ fn a_command_that_ignores_stop_is_killed_on_the_second_signal() {
 }
 
 #[test]
+fn a_time_limit_counts_running_but_not_waiting() {
+    let bench = Bench::new();
+    let mut running = bench.shell("touch started; until [ -e go ]; do sleep 0.05; done");
+    until("the first job", exists(&bench.path("started")));
+    let limited = |script| {
+        bench
+            .command(&["run", "--time-limit", "2", "--", "sh", "-c", script])
+            .spawn()
+            .unwrap()
+    };
+    let quick = limited("touch quick-ran");
+    let slow = limited("touch slow-ran; sleep 60");
+    // Longer than the limit, all of it spent waiting.
+    thread::sleep(Duration::from_secs(3));
+    fs::write(bench.path("go"), "").unwrap();
+    assert!(running.wait().unwrap().success());
+    assert!(quick.wait_with_output().unwrap().status.success());
+    let slow = slow.wait_with_output().unwrap();
+    assert!(bench.path("slow-ran").exists());
+    assert_eq!(slow.status.code(), Some(124));
+    let said = String::from_utf8(slow.stderr).unwrap();
+    assert!(said.contains("its time limit"), "{said}");
+}
+
+#[test]
+fn a_job_stopped_while_waiting_is_recorded() {
+    let bench = Bench::new();
+    let mut running = bench.shell("touch started; until [ -e go ]; do sleep 0.05; done");
+    until("the first job", exists(&bench.path("started")));
+    let mut waiter = bench.shell("touch waiter-ran");
+    let mut byte = [0];
+    waiter
+        .stderr
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut byte)
+        .unwrap();
+    kill("-TERM", waiter.id());
+    assert_eq!(waiter.wait().unwrap().code(), Some(128 + 15));
+    fs::write(bench.path("go"), "").unwrap();
+    running.wait().unwrap();
+    assert!(!bench.path("waiter-ran").exists());
+    let report = String::from_utf8(bench.run(&["report"]).stdout).unwrap();
+    assert!(report.contains("Jobs finished:        1"), "{report}");
+    assert!(report.contains("Stopped while waiting: 1"), "{report}");
+}
+
+#[test]
 fn a_job_can_call_oriv_layer_again() {
     let bench = Bench::new();
     let program = env!("CARGO_BIN_EXE_oriv-layer");

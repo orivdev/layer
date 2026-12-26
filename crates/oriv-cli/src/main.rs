@@ -28,6 +28,8 @@ USAGE:
 OPTIONS FOR run:
   --label <text>      Name shown to others (default: the program's name)
   --max-wait <secs>   Give up with exit code 75 if it is not our turn by then
+  --time-limit <secs> Stop the command after it has run this long, with exit code
+                      124; waiting does not count
   --observe           Never wait; only record whether the job would have waited
   --fail-open         If the queue itself fails, run the command anyway
 

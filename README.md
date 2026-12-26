@@ -17,7 +17,7 @@ oriv-layer run -- cargo test --workspace
 
 Or [add a hook](docs/HOOKS.md) and Claude Code, Codex and Antigravity do this by themselves.
 
-- **Fair:** jobs start in the order they arrived, across terminals, projects and agents. Jobs that usually finish within 2 minutes go first, but can hold up a longer one for about 10 minutes at most.
+- **Fair:** jobs start in the order they arrived, across terminals, projects and agents. Jobs that have lately finished within 2 minutes every time go first. Once they have taken 10 minutes from a longer job, it goes next.
 - **Crash-safe:** if a job or its agent is killed, its place frees up by itself. If only the wrapper dies, the job keeps its place until it really ends.
 - **Transparent:** output and exit codes pass through, and waiting jobs say what they are waiting for every 20 seconds.
 - **No background service.** It is one program and a folder, `~/.oriv-layer`.
@@ -38,6 +38,7 @@ cargo test --workspace
 | `oriv-layer run -- <command>` | Wait for a turn, then run the command |
 | `oriv-layer run --observe -- <command>` | Never wait, but record whether it would have |
 | `oriv-layer run --max-wait 60 -- <command>` | Give up after 60 seconds with exit code 75, without running it |
+| `oriv-layer run --time-limit 600 -- <command>` | Stop the command after it has run for 10 minutes, with exit code 124. Waiting does not count |
 | `oriv-layer status` | This machine's memory and usable cores, the jobs in line, and heavy work running outside it |
 | `oriv-layer report` | How often jobs waited or ran short of cores, and for how long |
 | `oriv-layer hook <tool>` | Used by coding agents, see [docs/HOOKS.md](docs/HOOKS.md) |
