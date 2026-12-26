@@ -366,6 +366,21 @@ fn a_job_nobody_takes_runs_here() {
 }
 
 #[test]
+fn a_job_inside_another_one_is_offered_too() {
+    let program = env!("CARGO_BIN_EXE_oriv-layer");
+    let inner = format!("'{program}' run --max-wait 2 --label check -- touch ran; exit $?");
+    let bench = offering("touch asked; exit 6");
+    let run = || bench.run(&["run", "--", "sh", "-c", &inner]).status.code();
+    assert_eq!(run(), Some(6));
+    assert!(bench.path("asked").exists());
+    assert!(!bench.path("ran").exists());
+    // Refused, it runs under the outer job's place instead of waiting for it.
+    fs::write(bench.path("taker"), "#!/bin/sh\nexit 75\n").unwrap();
+    assert_eq!(run(), Some(0));
+    assert!(bench.path("ran").exists());
+}
+
+#[test]
 fn stopping_an_offered_job_does_not_start_it_here() {
     let bench = offering("trap 'exit 75' TERM; touch asked; while :; do sleep 0.05; done");
     let mut job = bench

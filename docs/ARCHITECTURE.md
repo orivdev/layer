@@ -65,4 +65,4 @@ A job may call `oriv-layer run` itself. `ORIV_LAYER_JOB` marks the outer job, an
 - **Any other exit code** is the job's own result.
 - `--time-limit` applies to it, and stopping the job stops it without starting the command here.
 
-A job done elsewhere takes no place in the line and is not in `history.jsonl`.
+A job done elsewhere takes no place in the line and is not in `history.jsonl`. A job inside another one is offered too; the outer job keeps its place meanwhile.
