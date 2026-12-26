@@ -157,7 +157,9 @@ fn offer(options: &Options, signals: &Signals) -> io::Result<Option<u8>> {
     let Some(offer) = Config::load(&queue).ok().and_then(|config| config.offer) else {
         return Ok(None);
     };
-    if !offer.labels.contains(&options.label()) || inside_running_job(&queue).unwrap_or(true) {
+    // A job inside another one is offered too: agents often wrap a check in a
+    // script of their own, which then holds its place for a shorter time.
+    if !offer.labels.contains(&options.label()) {
         return Ok(None);
     }
     let child = match Command::new(&offer.to).args(&options.command).spawn() {
