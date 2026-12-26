@@ -25,6 +25,8 @@ use crate::{Config, open_queue};
 const JOB_VARIABLE: &str = "ORIV_LAYER_JOB";
 /// "Try again later", as in `sysexits.h`.
 const EXIT_NOT_OUR_TURN: u8 = 75;
+/// How a program that was offered a job says no, even after it has started.
+const EXIT_NOT_TAKEN: u8 = 75;
 /// The same as `timeout`.
 const EXIT_TIME_LIMIT: u8 = 124;
 
@@ -106,6 +108,9 @@ impl Options {
 
 pub fn run(options: &Options) -> io::Result<u8> {
     let signals = Signals::watch()?;
+    if let Some(code) = offer(options, &signals)? {
+        return Ok(code);
+    }
     let place = match take_place(options, &signals) {
         Ok(Turn::GaveUp(code)) => return Ok(code),
         Ok(Turn::Ours(place)) => Some(place),
@@ -140,6 +145,34 @@ pub fn run(options: &Options) -> io::Result<u8> {
     cores.settle(Instant::now());
     place.finish(code, Some((started.elapsed(), &cores)));
     Ok(code)
+}
+
+/// Lets another program run the command, if the settings name one for it. `None`
+/// means it did not, for whatever reason, so the command still has to run here.
+fn offer(options: &Options, signals: &Signals) -> io::Result<Option<u8>> {
+    // Problems with the queue or its settings are reported when we line up.
+    let Ok(queue) = open_queue() else {
+        return Ok(None);
+    };
+    let Some(offer) = Config::load(&queue).ok().and_then(|config| config.offer) else {
+        return Ok(None);
+    };
+    if !offer.labels.contains(&options.label()) || inside_running_job(&queue).unwrap_or(true) {
+        return Ok(None);
+    }
+    let child = match Command::new(&offer.to).args(&options.command).spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!("oriv-layer: cannot run {}: {err}", offer.to.display());
+            return Ok(None);
+        }
+    };
+    let code = supervise(child, signals, options.time_limit, || {})?;
+    // Told to stop, even if the program answered with a "no" of its own.
+    if let Some(signal) = signals.ever_received() {
+        return Ok(Some(signal_code(signal)));
+    }
+    Ok((code != EXIT_NOT_TAKEN).then_some(code))
 }
 
 /// Our turn, with what is needed to give it back.
@@ -471,27 +504,45 @@ fn millis(time: Duration) -> u64 {
 }
 
 /// The last stop signal we got, if any.
-struct Signals(Arc<AtomicUsize>);
+struct Signals {
+    last: Arc<AtomicUsize>,
+    /// Unlike `last`, never cleared.
+    ever: Arc<AtomicUsize>,
+}
 
 impl Signals {
     fn watch() -> io::Result<Self> {
-        let last = Arc::new(AtomicUsize::new(0));
+        let signals = Self {
+            last: Arc::default(),
+            ever: Arc::default(),
+        };
         for signal in [SIGINT, SIGTERM, SIGHUP] {
             let value = usize::try_from(signal).map_err(io::Error::other)?;
-            signal_hook::flag::register_usize(signal, Arc::clone(&last), value)?;
+            for seen in [&signals.last, &signals.ever] {
+                signal_hook::flag::register_usize(signal, Arc::clone(seen), value)?;
+            }
         }
-        Ok(Self(last))
+        Ok(signals)
     }
 
     fn received(&self) -> Option<i32> {
-        match self.0.load(Ordering::SeqCst) {
+        Self::read(&self.last)
+    }
+
+    /// Any signal since the start, also one that was already passed on.
+    fn ever_received(&self) -> Option<i32> {
+        Self::read(&self.ever)
+    }
+
+    fn read(seen: &AtomicUsize) -> Option<i32> {
+        match seen.load(Ordering::SeqCst) {
             0 => None,
             signal => i32::try_from(signal).ok(),
         }
     }
 
     fn clear(&self) {
-        self.0.store(0, Ordering::SeqCst);
+        self.last.store(0, Ordering::SeqCst);
     }
 }
 
