@@ -56,3 +56,13 @@ A process that detached from its parent before the stop is not found.
 ## Nested runs
 
 A job may call `oriv-layer run` itself. `ORIV_LAYER_JOB` marks the outer job, and the inner run goes ahead under its place instead of waiting for itself.
+
+## Offering jobs elsewhere
+
+`"offer": {"to": "/path/to/program", "labels": ["check.sh"]}` in `config.json` offers jobs with those labels to another program before they line up. It is meant for a program that runs them on a second machine. It gets the command as its arguments, in the same folder.
+
+- **Exit code 75** means it did not do the job, even if it had started. The job then lines up here as usual. The same happens if the program is missing.
+- **Any other exit code** is the job's own result.
+- `--time-limit` applies to it, and stopping the job stops it without starting the command here.
+
+A job done elsewhere takes no place in the line and is not in `history.jsonl`.

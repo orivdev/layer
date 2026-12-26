@@ -34,7 +34,8 @@ OPTIONS FOR run:
   --fail-open         If the queue itself fails, run the command anyway
 
 The queue lives in ~/.oriv-layer. Settings go in ~/.oriv-layer/config.json:
-  {\"slots\": 2, \"observe\": false, \"skip_folders\": [\"/path/to/project\"]}";
+  {\"slots\": 2, \"observe\": false, \"skip_folders\": [\"/path/to/project\"],
+   \"offer\": {\"to\": \"/path/to/program\", \"labels\": [\"check.sh\"]}}";
 
 /// Bad usage, as in `sysexits.h`.
 const EXIT_USAGE: u8 = 64;
@@ -50,6 +51,16 @@ struct Config {
     observe: bool,
     /// The hook leaves commands in these folders alone.
     skip_folders: Vec<PathBuf>,
+    offer: Option<Offer>,
+}
+
+/// Jobs to offer to another program, such as one that runs them on a second
+/// machine, before they line up here.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Offer {
+    to: PathBuf,
+    labels: Vec<String>,
 }
 
 impl Config {

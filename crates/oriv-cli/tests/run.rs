@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -324,6 +325,57 @@ fn observe_in_the_config_applies_to_every_job() {
     assert!(bench.run(&["run", "--", "true"]).status.success());
     fs::write(bench.path("go"), "").unwrap();
     running.wait().unwrap();
+}
+
+/// Offers jobs labelled `check` to a script with this text.
+fn offering(script: &str) -> Bench {
+    let bench = Bench::new();
+    let path = bench.path("taker");
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    bench.config(&format!(
+        r#"{{"slots": 1, "offer": {{"to": "{}", "labels": ["check"]}}}}"#,
+        path.display()
+    ));
+    bench
+}
+
+#[test]
+fn a_taken_offer_skips_the_line_and_does_not_run_here() {
+    let bench = offering(r#"echo "took $*"; exit 3"#);
+    let mut running = bench.shell("touch started; until [ -e go ]; do sleep 0.05; done");
+    until("the first job", exists(&bench.path("started")));
+    let out = bench.run(&["run", "--label", "check", "--", "touch", "ran here"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(out.stdout, b"took touch ran here\n");
+    assert!(!bench.path("ran here").exists());
+    fs::write(bench.path("go"), "").unwrap();
+    running.wait().unwrap();
+}
+
+#[test]
+fn a_job_nobody_takes_runs_here() {
+    let bench = offering("touch asked; exit 75");
+    let run = |label: &str| bench.run(&["run", "--label", label, "--", "sh", "-c", "exit 4"]);
+    assert_eq!(run("other").status.code(), Some(4));
+    assert!(!bench.path("asked").exists(), "only named jobs are offered");
+    assert_eq!(run("check").status.code(), Some(4));
+    assert!(bench.path("asked").exists());
+    fs::remove_file(bench.path("taker")).unwrap();
+    assert_eq!(run("check").status.code(), Some(4));
+}
+
+#[test]
+fn stopping_an_offered_job_does_not_start_it_here() {
+    let bench = offering("trap 'exit 75' TERM; touch asked; while :; do sleep 0.05; done");
+    let mut job = bench
+        .command(&["run", "--label", "check", "--", "touch", "ran"])
+        .spawn()
+        .unwrap();
+    until("the offer", exists(&bench.path("asked")));
+    kill("-TERM", job.id());
+    assert_eq!(job.wait().unwrap().code(), Some(128 + 15));
+    assert!(!bench.path("ran").exists());
 }
 
 #[test]
